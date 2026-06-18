@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- 头像走腾讯 CDN，no-referrer 避免把仪表盘地址泄露给第三方 -->
+    <meta name="referrer" content="no-referrer" />
+    <title>配额中枢</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">⚖️</span>
+        <h1>配额中枢</h1>
+      </div>
+      <nav class="tabs">
+        <button type="button" class="tab active" data-tab="dashboard">数据中台</button>
+        <button type="button" class="tab" data-tab="config">配置</button>
+      </nav>
+      <button type="button" id="refresh" class="ghost-btn" title="刷新">↻ 刷新</button>
+    </header>
+
+    <main>
+      <!-- ===================== 数据中台 ===================== -->
+      <section id="tab-dashboard" class="tab-panel active">
+        <div id="cards" class="cards"></div>
+
+        <div class="charts">
+          <div class="panel chart-panel">
+            <div class="panel-head">
+              <h2>用量趋势（当前窗口）</h2>
+              <span id="series-legend" class="muted"></span>
+            </div>
+            <div id="chart-trend" class="echart"></div>
+            <div id="chart-trend-empty" class="empty is-hidden"></div>
+          </div>
+          <div class="panel chart-panel">
+            <div class="panel-head">
+              <h2>用量占比</h2>
+              <span id="dist-legend" class="muted"></span>
+            </div>
+            <div id="chart-dist" class="echart"></div>
+            <div id="chart-dist-empty" class="empty is-hidden"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="seg">
+              <button type="button" class="seg-btn active" data-view="groups">按群</button>
+              <button type="button" class="seg-btn" data-view="users">按人</button>
+            </div>
+            <input id="filter" class="filter" type="search" placeholder="筛选 ID…" />
+          </div>
+          <div id="table-wrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- ===================== 配置 ===================== -->
+      <section id="tab-config" class="tab-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>插件配置</h2>
+            <button type="button" id="save-config" class="primary-btn">保存配置</button>
+          </div>
+          <div id="config-form" class="config-form"></div>
+          <p id="config-status" class="status"></p>
+        </div>
+      </section>
+    </main>
+
+    <!-- 编辑配额弹窗 -->
+    <div id="modal" class="modal hidden">
+      <div class="modal-card">
+        <h3 id="modal-title">编辑配额</h3>
+        <p id="modal-sub" class="muted"></p>
+        <label>调用次数上限 <small>(-1 不限，留空用默认)</small>
+          <input id="m-calls" type="number" />
+        </label>
+        <label>Token 上限 <small>(-1 不限，留空用默认)</small>
+          <input id="m-tokens" type="number" />
+        </label>
+        <label>时间窗口（小时）<small>(留空用全局默认)</small>
+          <input id="m-hours" type="number" step="0.5" min="0" />
+        </label>
+        <label class="row"><input id="m-enabled" type="checkbox" checked /> 启用对该实体的限制</label>
+        <div class="modal-actions">
+          <button type="button" id="m-clear" class="danger-btn">清除覆盖</button>
+          <span class="spacer"></span>
+          <button type="button" id="m-cancel" class="ghost-btn">取消</button>
+          <button type="button" id="m-save" class="primary-btn">保存</button>
+        </div>
+        <p id="modal-status" class="status"></p>
+      </div>
+    </div>
+
+    <!-- 群成员弹窗 -->
+    <div id="members-modal" class="modal hidden">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h3 id="members-title">群成员</h3>
+          <button type="button" id="members-close" class="ghost-btn">关闭</button>
+        </div>
+        <p id="members-sub" class="muted"></p>
+        <div id="members-body" class="table-wrap"></div>
+      </div>
+    </div>
+
+    <!-- 群备注弹窗 -->
+    <div id="remark-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>设置群备注</h3>
+        <p id="remark-sub" class="muted"></p>
+        <label>备注 <small>(最多 64 字，留空清除)</small>
+          <input id="remark-input" type="text" maxlength="64" />
+        </label>
+        <div class="modal-actions">
+          <span class="spacer"></span>
+          <button type="button" id="remark-cancel" class="ghost-btn">取消</button>
+          <button type="button" id="remark-save" class="primary-btn">保存</button>
+        </div>
+        <p id="remark-status" class="status"></p>
+      </div>
+    </div>
+
+    <!-- 通用确认弹窗（iframe 沙箱禁用了原生 confirm，故自建） -->
+    <div id="confirm-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3 id="confirm-title">确认操作</h3>
+        <p id="confirm-msg" class="muted"></p>
+        <div class="modal-actions">
+          <span class="spacer"></span>
+          <button type="button" id="confirm-cancel" class="ghost-btn">取消</button>
+          <button type="button" id="confirm-ok" class="danger-btn">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- 本地打包的 ECharts 6.0.0；相对路径会被框架重写成带令牌的同源 URL，离线可用 -->
+    <script src="./echarts.min.js"></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

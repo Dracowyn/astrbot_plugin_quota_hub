@@ -1,0 +1,39 @@
+# ===== 运行时数据：绝对不要提交（含数据库与主框架配置/凭证）=====
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+temp/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.venv/
+venv/
+
+# ===== 日志 =====
+*.log
+logs/
+
+# ===== IDE / 编辑器 / 系统 =====
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

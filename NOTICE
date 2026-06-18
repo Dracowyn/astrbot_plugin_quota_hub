@@ -1,0 +1,19 @@
+astrbot_plugin_quota_hub
+Copyright (c) 2026 Dracowyn
+
+本插件依据 MIT License 分发（见 LICENSE 文件）。
+
+本插件捆绑分发了以下第三方组件，其各自的许可与归属声明在此保留：
+
+------------------------------------------------------------------------
+Apache ECharts (v6.0.0)
+------------------------------------------------------------------------
+文件      : pages/dashboard/echarts.min.js
+版权      : The Apache Software Foundation
+许可       : Apache License, Version 2.0
+许可全文   : https://www.apache.org/licenses/LICENSE-2.0
+项目主页   : https://echarts.apache.org/
+
+该文件顶部完整保留了原始的 Apache License 2.0 声明。
+其中另含 Microsoft Corporation 提供的 TypeScript 运行时辅助代码片段
+（tslib，ISC 风格许可），相应声明同样保留在该文件内。

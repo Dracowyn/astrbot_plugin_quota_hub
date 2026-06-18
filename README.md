@@ -1,0 +1,86 @@
+# 配额中枢 · astrbot_plugin_quota_hub
+
+对 **个人私聊 / 整个群共享 / 群内每个成员** 三种作用域，按 **滚动时间窗口** 做
+**调用次数** 与 **Token 额度** 双重限额。内置 **数据中台** 可视化与动态调参，
+管理员可用指令实时调整配额。无需 Redis、无需额外端口——纯用 AstrBot 原生「插件
+Pages」+ SQLite（Python 内置）。
+
+> 用来替代旧的 `astrbot_plugin_daily_limit`（其依赖 Redis、额外 Flask 服务、且只统计调用次数）。
+> **启用本插件后请在 WebUI 禁用旧插件**，否则两者都挂 `on_llm_request` 会造成双重限流。
+
+## 安装
+
+- **方式一（推荐）**：AstrBot WebUI → 插件市场，搜索 `astrbot_plugin_quota_hub` 安装。
+- **方式二**：克隆到 AstrBot 的 `data/plugins/` 目录后在 WebUI 重载插件：
+
+  ```bash
+  cd AstrBot/data/plugins
+  git clone https://github.com/Dracowyn/astrbot_plugin_quota_hub.git
+  ```
+
+仅依赖 Python 标准库与 AstrBot 自带依赖（quart），无需额外安装。要求 AstrBot `>=4.24.2`。
+
+## 特性
+
+- **三作用域同时生效**：群聊消息会 **同时** 检查「全群共享额度」与「群内成员个人额度」，任一超限即拦截。
+- **双指标**：调用次数为硬限；Token 为软限（窗口内累计达上限即拦截下一条）。`-1` 表示该指标不限。
+- **滚动窗口**：统计「最近 N 小时」（默认 5，可配），随时间平滑滚动。可对单实体设置专属窗口。
+- **逐实体覆盖**：可对具体某个人 / 某个群 / 某群内某人设置专属配额，覆盖默认值。
+- **两种生效范围**：`allowlist`（默认，仅监控列表内生效）或 `all`（全员生效，白名单豁免）。
+- **数据中台**：默认展示按群 / 按人用量、趋势图，可在页面上直接编辑配额、重置用量；顶部 TAB 可切到配置页。
+- **高并发友好**：限流判定走 **内存滚动窗口聚合器**（零数据库访问），用量 **异步批量** 落盘到 SQLite，瓶颈始终是 LLM 而非数据库。
+
+## 管理员指令
+
+```
+/quota me                                   查询自己的用量与剩余
+/quota help                                 指令帮助
+/quota set user   <用户ID> <次数> <Token> [小时]
+/quota set group  <群号>   <次数> <Token> [小时]
+/quota set member <群号> <用户ID> <次数> <Token> [小时]
+/quota clear  user|group|member <...>       删除覆盖（回落默认）
+/quota reset  user|group|member <...>       清空当前窗口用量
+/quota monitor add|del group|user <ID>      维护监控名单（allowlist 模式）
+/quota exempt  add|del group|user <ID>      维护白名单（all 模式）
+/quota stats                                用量概览
+```
+次数 / Token 填 `-1` 表示不限；小时省略则用全局默认窗口。
+
+## 数据中台
+
+WebUI → 插件列表 → 进入「配额中枢」插件详情 → 打开「配额中枢」Page：
+
+- **数据中台**（默认）：概览卡片、用量趋势图、按群 / 按人用量表；每行可「编辑配额 / 重置 / 查看成员」。
+- **配置**：从 schema 渲染表单，编辑后保存即生效（含监控 / 白名单、默认配额、窗口、拦截文案等）。
+
+## 架构
+
+```
+main.py            插件入口：on_llm_request 拦截 / on_llm_response 回填 / 指令 / 注册 Web API
+core/aggregator.py 内存滚动窗口聚合器（热路径，零 DB）
+core/writer.py     异步批量落盘队列
+core/storage.py    SQLite(WAL + busy_timeout，单写连接 + 锁 + to_thread)
+core/quota.py      配额解析（覆盖优先）/ 拦截判定 / 文案
+core/windows.py    滚动窗口时间计算
+core/models.py     不可变模型与作用域工具
+api/routes.py      数据中台 Web API（Mixin）
+pages/dashboard/   前端（index.html / app.js / style.css）
+```
+
+数据存储于 `data/plugin_data/astrbot_plugin_quota_hub/quota.db`。
+
+## 测试
+
+```bash
+cd data/plugins/astrbot_plugin_quota_hub
+pytest -q                       # 全部单元/集成测试
+pytest --cov=core --cov-report=term-missing -q   # 覆盖率（核心逻辑 >90%）
+```
+
+## 许可证
+
+[MIT](./LICENSE) © 2026 Dracowyn
+
+## 致谢
+
+- 图表由 [Apache ECharts](https://echarts.apache.org/) 6.0.0 驱动（Apache-2.0，已本地打包，离线可用）。第三方组件声明见 [NOTICE](./NOTICE)。

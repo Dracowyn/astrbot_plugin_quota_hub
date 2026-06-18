@@ -1,0 +1,15 @@
+name: astrbot_plugin_quota_hub
+desc: 配额中枢——对个人/群聊/群内成员按滚动时间窗口做调用次数与 Token 双重限额，内置数据中台可视化与动态调参。
+short_desc: 调用/Token 配额中枢与数据中台
+version: 0.1.0
+author: Dracowyn
+repo: "https://github.com/Dracowyn/astrbot_plugin_quota_hub"
+display_name: 配额中枢
+support_platforms:
+  - aiocqhttp
+  - qq_official
+  - qq_official_webhook
+astrbot_version: ">=4.24.2"
+pages:
+  - name: dashboard
+    title: 配额中枢

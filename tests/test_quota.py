@@ -1,0 +1,147 @@
+"""配额解析、拦截判定与文案格式化的单元测试。"""
+
+from __future__ import annotations
+
+from core import quota
+from core.models import Decision, Override, Quota
+
+
+# --- resolve_quota -------------------------------------------------------
+
+DEFAULTS = Quota(call_limit=30, token_limit=1000, window_hours=5.0, enabled=True)
+
+
+def test_resolve_quota_no_override_returns_defaults():
+    assert quota.resolve_quota(DEFAULTS, None) == DEFAULTS
+
+
+def test_resolve_quota_partial_override_merges_fields():
+    ov = Override(scope="member", group_id="g", user_id="u", call_limit=5)
+    merged = quota.resolve_quota(DEFAULTS, ov)
+    assert merged.call_limit == 5  # 覆盖
+    assert merged.token_limit == 1000  # 回落默认
+    assert merged.window_hours == 5.0
+    assert merged.enabled is True
+
+
+def test_resolve_quota_override_can_set_unlimited_and_window():
+    ov = Override(scope="group", group_id="g", call_limit=-1, window_hours=2.0)
+    merged = quota.resolve_quota(DEFAULTS, ov)
+    assert merged.call_limit == -1
+    assert merged.window_hours == 2.0
+
+
+def test_resolve_quota_disabled_override_disables_scope():
+    ov = Override(scope="private", user_id="u", enabled=False)
+    merged = quota.resolve_quota(DEFAULTS, ov)
+    assert merged.enabled is False
+
+
+# --- evaluate_scope ------------------------------------------------------
+
+
+def test_unlimited_never_blocks():
+    q = Quota(call_limit=-1, token_limit=-1)
+    assert quota.evaluate_scope(q, used_calls=10_000, used_tokens=10_000) == (
+        False,
+        None,
+        0,
+        0,
+    )
+
+
+def test_calls_allowed_until_limit():
+    q = Quota(call_limit=3, token_limit=-1)
+    assert quota.evaluate_scope(q, 2, 0)[0] is False  # 第 3 次允许
+    assert quota.evaluate_scope(q, 3, 0) == (True, "calls", 3, 3)  # 第 4 次拦截
+
+
+def test_zero_call_limit_blocks_immediately():
+    q = Quota(call_limit=0, token_limit=-1)
+    assert quota.evaluate_scope(q, 0, 0) == (True, "calls", 0, 0)
+
+
+def test_tokens_soft_limit_blocks_when_reached():
+    q = Quota(call_limit=-1, token_limit=100)
+    assert quota.evaluate_scope(q, 0, 99)[0] is False
+    assert quota.evaluate_scope(q, 0, 100) == (True, "tokens", 100, 100)
+
+
+def test_calls_checked_before_tokens():
+    q = Quota(call_limit=1, token_limit=100)
+    # 调用数已超 → 先报 calls
+    assert quota.evaluate_scope(q, 1, 999)[1] == "calls"
+
+
+def test_disabled_quota_never_blocks():
+    q = Quota(call_limit=0, token_limit=0, enabled=False)
+    assert quota.evaluate_scope(q, 100, 100)[0] is False
+
+
+# --- format_block_message -----------------------------------------------
+
+
+def test_format_block_message_substitutes_variables():
+    d = Decision(
+        blocked=True,
+        scope="member",
+        metric="calls",
+        used=30,
+        limit=30,
+        window_hours=5.0,
+        reset_in=3660,
+    )
+    msg = quota.format_block_message(
+        "{scope_label}{metric_label} {used}/{limit} 窗口{window_hours}h 恢复{reset_in}",
+        d,
+    )
+    assert "你在本群调用次数 30/30" in msg
+    assert "窗口5h" in msg
+    assert "1小时1分钟" in msg
+
+
+def test_format_block_message_unknown_variable_falls_back():
+    d = Decision(blocked=True, scope="group", metric="tokens", used=5, limit=5)
+    msg = quota.format_block_message("{nonexistent_var}", d)
+    assert "5/5" in msg  # 退回安全文案
+
+
+# --- decide_scopes（群聊双作用域同时生效）-------------------------------
+
+
+def test_decide_scopes_all_clear():
+    items = [
+        ("group", Quota(10, -1, 5), 2, 0, 1000.0),
+        ("member", Quota(5, -1, 5), 1, 0, 1000.0),
+    ]
+    assert quota.decide_scopes(items, 2000.0).blocked is False
+
+
+def test_decide_scopes_group_blocks_first():
+    items = [
+        ("group", Quota(2, -1, 5), 2, 0, 1000.0),  # 群超限
+        ("member", Quota(5, -1, 5), 0, 0, None),
+    ]
+    d = quota.decide_scopes(items, 2000.0)
+    assert d.blocked and d.scope == "group" and d.metric == "calls"
+
+
+def test_decide_scopes_member_blocks_when_group_ok():
+    items = [
+        ("group", Quota(100, -1, 5), 2, 0, 1000.0),  # 群未超
+        ("member", Quota(2, -1, 5), 2, 0, 1500.0),  # 成员超限
+    ]
+    d = quota.decide_scopes(items, 2000.0)
+    assert d.blocked and d.scope == "member" and d.metric == "calls"
+
+
+def test_decide_scopes_skips_disabled_scope():
+    items = [("group", Quota(0, 0, 5, enabled=False), 99, 99, 1000.0)]
+    assert quota.decide_scopes(items, 2000.0).blocked is False
+
+
+def test_decide_scopes_computes_reset_in():
+    # oldest=1000, now=2000, 5h 窗口=18000 → reset_in = 18000-(2000-1000)=17000
+    items = [("group", Quota(1, -1, 5), 1, 0, 1000.0)]
+    d = quota.decide_scopes(items, 2000.0)
+    assert d.blocked and d.reset_in == 17000.0

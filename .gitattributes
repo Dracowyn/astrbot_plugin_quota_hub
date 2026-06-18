@@ -1,0 +1,2 @@
+# 本地打包的第三方库：从 GitHub 语言统计中排除，避免仓库被误判为 JS 主导
+pages/dashboard/echarts.min.js linguist-vendored

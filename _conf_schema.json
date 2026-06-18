@@ -1,0 +1,104 @@
+{
+  "enabled": {
+    "description": "启用配额限制",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后插件不再拦截任何请求，但仍会记录用量供中台统计。"
+  },
+  "enforcement_mode": {
+    "description": "生效范围模式",
+    "type": "string",
+    "default": "allowlist",
+    "options": ["allowlist", "all"],
+    "hint": "allowlist：仅对监控列表内的群/人生效；all：默认对所有人生效，白名单豁免。"
+  },
+  "window_hours": {
+    "description": "滚动时间窗口（小时）",
+    "type": "float",
+    "default": 5,
+    "hint": "统计最近 N 小时的用量，随时间平滑滚动。可被单实体覆盖值覆盖。"
+  },
+  "default_private_calls": {
+    "description": "默认·私聊·调用次数上限",
+    "type": "int",
+    "default": 50,
+    "hint": "-1 表示不限。"
+  },
+  "default_private_tokens": {
+    "description": "默认·私聊·Token 上限",
+    "type": "int",
+    "default": -1,
+    "hint": "-1 表示不限。"
+  },
+  "default_group_calls": {
+    "description": "默认·整个群共享·调用次数上限",
+    "type": "int",
+    "default": 200,
+    "hint": "全群所有成员共享此额度。-1 表示不限。"
+  },
+  "default_group_tokens": {
+    "description": "默认·整个群共享·Token 上限",
+    "type": "int",
+    "default": 1000000,
+    "hint": "全群所有成员共享此额度。-1 表示不限。"
+  },
+  "default_member_calls": {
+    "description": "默认·群内每个成员·调用次数上限",
+    "type": "int",
+    "default": 30,
+    "hint": "群内每名成员各自的额度。-1 表示不限。"
+  },
+  "default_member_tokens": {
+    "description": "默认·群内每个成员·Token 上限",
+    "type": "int",
+    "default": -1,
+    "hint": "群内每名成员各自的额度。-1 表示不限。"
+  },
+  "monitored_groups": {
+    "description": "监控群列表（allowlist 模式）",
+    "type": "list",
+    "default": [],
+    "hint": "仅这些群会被限流。群号字符串。"
+  },
+  "monitored_users": {
+    "description": "监控用户列表（allowlist 模式，私聊）",
+    "type": "list",
+    "default": [],
+    "hint": "仅这些用户的私聊会被限流。用户 ID 字符串。"
+  },
+  "exempt_groups": {
+    "description": "豁免群列表（all 模式）",
+    "type": "list",
+    "default": [],
+    "hint": "all 模式下，这些群不受限。"
+  },
+  "exempt_users": {
+    "description": "豁免用户列表（all 模式）",
+    "type": "list",
+    "default": [],
+    "hint": "all 模式下，这些用户不受限（私聊与群内均豁免）。"
+  },
+  "skip_prefixes": {
+    "description": "跳过前缀",
+    "type": "list",
+    "default": ["/", "#"],
+    "hint": "以这些前缀开头的消息视为指令，不计入也不拦截。"
+  },
+  "send_block_message": {
+    "description": "拦截时发送提示",
+    "type": "bool",
+    "default": true
+  },
+  "block_message": {
+    "description": "拦截提示模板",
+    "type": "text",
+    "default": "⚠️ 已达使用上限（{scope_label} {metric_label}：{used}/{limit}），约 {reset_in} 后恢复。如需提升请联系管理员。",
+    "hint": "可用变量：{scope} {scope_label} {metric} {metric_label} {used} {limit} {window_hours} {reset_in}"
+  },
+  "retention_days": {
+    "description": "用量数据保留天数",
+    "type": "int",
+    "default": 30,
+    "hint": "超过该天数的逐条用量记录会被定期清理（仅影响中台历史，不影响实时限流）。"
+  }
+}
