@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from .models import METRIC_LABELS, SCOPE_LABELS, Decision, Override, Quota
+from .models import (
+    METRIC_LABELS,
+    OUTCOME_BLOCK,
+    OUTCOME_FALLBACK,
+    OUTCOME_NORMAL,
+    SCOPE_LABELS,
+    Decision,
+    Override,
+    Quota,
+)
 from .windows import format_duration, reset_in_seconds
 
 # decide_scopes 的输入项：(scope, quota, used_calls, used_tokens, oldest_ts)
@@ -26,6 +35,32 @@ def resolve_quota(defaults: Quota, override: Override | None) -> Quota:
         if override.window_hours is None
         else override.window_hours,
         enabled=override.enabled,
+        fallback_provider_id=defaults.fallback_provider_id
+        if override.fallback_provider_id is None
+        else override.fallback_provider_id,
+        fallback_call_limit=defaults.fallback_call_limit
+        if override.fallback_call_limit is None
+        else override.fallback_call_limit,
+        fallback_token_limit=defaults.fallback_token_limit
+        if override.fallback_token_limit is None
+        else override.fallback_token_limit,
+    )
+
+
+def _add_budget(limit: int, budget: int) -> int:
+    """常规上限叠加回退额度得到硬上限；``-1``（不限）或额度 <=0 时保持常规上限。"""
+    if limit < 0 or budget <= 0:
+        return limit
+    return limit + budget
+
+
+def hard_quota(quota: Quota) -> Quota:
+    """把回退额度叠加进上限，得到「硬上限」配额，用于区分回退区间与真正拦截。"""
+    return Quota(
+        call_limit=_add_budget(quota.call_limit, quota.fallback_call_limit),
+        token_limit=_add_budget(quota.token_limit, quota.fallback_token_limit),
+        window_hours=quota.window_hours,
+        enabled=quota.enabled,
     )
 
 
@@ -50,26 +85,52 @@ def evaluate_scope(
 
 
 def decide_scopes(items: Sequence[ScopeUsage], now: float) -> Decision:
-    """对多个作用域依次判定，任一超限即返回拦截（其余跳过）。
+    """对多个作用域依次判定，返回三态结果（正常 / 回退 / 拦截）。
 
-    用于群聊「全群 + 群内成员」双作用域同时生效：只要其一超限即拦截。
-    ``items`` 由调用方用聚合器用量 + 已解析配额组装，本函数保持纯粹便于测试。
+    用于群聊「全群 + 群内成员」双作用域同时生效。优先级：任一作用域达到硬上限即
+    **拦截**（立即返回）；否则若有作用域处于「常规上限 < 用量 <= 硬上限」的**回退**
+    区间，则返回第一个回退判定（携带该作用域的备用供应商）；都未超限则**正常**。
+
+    调用方须保证：仅当全局开启回退、且某实体备用供应商有效时，传入 quota 的
+    ``fallback_*_limit`` 才为正；否则应清零，使硬上限=常规上限，从而超限即拦截。
     """
+    fallback: Decision | None = None
     for scope, quota, used_calls, used_tokens, oldest in items:
         if not quota.enabled:
             continue
         blocked, metric, used, limit = evaluate_scope(quota, used_calls, used_tokens)
-        if blocked:
+        if not blocked:
+            continue
+        # 已超常规上限：用「硬上限」配额再判一次，区分回退区间与真正拦截。
+        hard_blocked, h_metric, h_used, h_limit = evaluate_scope(
+            hard_quota(quota), used_calls, used_tokens
+        )
+        if hard_blocked or not quota.fallback_provider_id:
             return Decision(
                 blocked=True,
+                outcome=OUTCOME_BLOCK,
+                scope=scope,
+                metric=h_metric if hard_blocked else metric,
+                used=h_used if hard_blocked else used,
+                limit=h_limit if hard_blocked else limit,
+                window_hours=quota.window_hours,
+                reset_in=reset_in_seconds(oldest, now, quota.window_hours),
+            )
+        if fallback is None:
+            fallback = Decision(
+                blocked=False,
+                outcome=OUTCOME_FALLBACK,
                 scope=scope,
                 metric=metric,
                 used=used,
                 limit=limit,
                 window_hours=quota.window_hours,
                 reset_in=reset_in_seconds(oldest, now, quota.window_hours),
+                fallback_provider_id=quota.fallback_provider_id,
             )
-    return Decision(blocked=False)
+    if fallback is not None:
+        return fallback
+    return Decision(blocked=False, outcome=OUTCOME_NORMAL)
 
 
 def _format_hours(window_hours: float) -> str:

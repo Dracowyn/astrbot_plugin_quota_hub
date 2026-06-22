@@ -54,6 +54,44 @@
     "default": -1,
     "hint": "群内每名成员各自的额度。-1 表示不限。"
   },
+  "over_limit_action": {
+    "description": "超限时的措施",
+    "type": "string",
+    "default": "block",
+    "options": ["block", "fallback"],
+    "option_labels": ["拦截并提示", "回退到备用模型"],
+    "hint": "block：达到上限直接拦截并提示；fallback：改用备用模型继续回复，直到备用额度也耗尽才拦截。"
+  },
+  "fallback_provider_id": {
+    "description": "默认·备用模型供应商",
+    "type": "string",
+    "default": "",
+    "hint": "选择「回退到备用模型」时的默认备用模型，可被逐实体覆盖。中台下拉为当前已加载的聊天模型供应商。"
+  },
+  "fallback_call_limit": {
+    "description": "默认·备用模型·额外调用次数",
+    "type": "int",
+    "default": 0,
+    "hint": "达到常规调用上限后，备用模型额外允许的调用次数（硬上限=常规上限+本值）。0 表示调用不回退（直接拦截）。"
+  },
+  "fallback_token_limit": {
+    "description": "默认·备用模型·额外 Token",
+    "type": "int",
+    "default": 0,
+    "hint": "达到常规 Token 上限后，备用模型额外允许的 Token（硬上限=常规上限+本值）。0 表示 Token 不回退。"
+  },
+  "send_fallback_message": {
+    "description": "回退时发送提示",
+    "type": "bool",
+    "default": true,
+    "hint": "切换到备用模型时在会话内提示；同一会话一个窗口内只提示一次。"
+  },
+  "fallback_message": {
+    "description": "回退提示模板",
+    "type": "text",
+    "default": "⚠️ 本{scope_label}常规{metric_label}已达上限（{used}/{limit}），已切换到备用模型继续为你服务，约 {reset_in} 后恢复。",
+    "hint": "可用变量：{scope} {scope_label} {metric} {metric_label} {used} {limit} {window_hours} {reset_in}"
+  },
   "monitored_groups": {
     "description": "监控群列表（allowlist 模式）",
     "type": "list",

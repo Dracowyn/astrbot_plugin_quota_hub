@@ -12,6 +12,9 @@ const state = {
   filter: "",
   schema: {},
   config: {},
+  // 各作用域的默认配额（用作配额编辑弹窗的占位提示），随对应列表接口返回刷新
+  defaults: { group: {}, private: {}, member: {} },
+  providers: [], // 可用聊天模型供应商 [{id,label}]，供回退模型下拉
 };
 
 // ---------------------------------------------------------------- 工具
@@ -25,6 +28,17 @@ function esc(s) {
 }
 
 const fmt = (n) => Number(n || 0).toLocaleString("en-US");
+
+// 秒数 → 中文可读时长，与后端 windows.format_duration 口径一致（如 2小时15分钟）。
+function fmtDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  if (total < 60) return `${total}秒`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes}分钟`;
+  const hours = Math.floor(minutes / 60);
+  const rem = minutes % 60;
+  return rem ? `${hours}小时${rem}分钟` : `${hours}小时`;
+}
 
 let toastTimer = null;
 function toast(message, isError) {
@@ -251,7 +265,7 @@ function renderTrend(series) {
   const tokens = series.map((p) => p.tokens);
   const calls = series.map((p) => p.calls);
   const peak = Math.max(0, ...tokens);
-  legend.textContent = `峰值 ${fmt(peak)} token / 桶`;
+  legend.textContent = `单时段峰值 ${fmt(peak)} token`;
   getChart("#chart-trend").setOption(
     {
       backgroundColor: "transparent",
@@ -274,14 +288,15 @@ function renderTrend(series) {
         axisLine: { lineStyle: { color: CC.border } }, axisTick: { show: false },
         axisLabel: { color: CC.muted, fontSize: 11, hideOverlap: true },
       },
+      // 轴名（Token / 调用）与右上角图例重复且会与图例文字重叠，故省略，统一由图例标识。
       yAxis: [
         {
-          type: "value", name: "Token", nameTextStyle: { color: CC.muted, fontSize: 11 },
+          type: "value",
           splitLine: { lineStyle: { color: CC.border, type: "dashed" } },
           axisLabel: { color: CC.muted, fontSize: 11, formatter: fmtCompact },
         },
         {
-          type: "value", name: "调用", nameTextStyle: { color: CC.muted, fontSize: 11 },
+          type: "value",
           splitLine: { show: false },
           axisLabel: { color: CC.muted, fontSize: 11, formatter: fmtCompact },
         },
@@ -365,9 +380,13 @@ function renderDist(rows, view) {
 async function loadTable() {
   try {
     if (state.view === "groups") {
-      state.groups = (await call("GET", "groups")).groups || [];
+      const data = await call("GET", "groups");
+      state.groups = data.groups || [];
+      state.defaults.group = data.defaults || {};
     } else {
-      state.users = (await call("GET", "users")).users || [];
+      const data = await call("GET", "users");
+      state.users = data.users || [];
+      state.defaults.private = data.defaults || {};
     }
     renderTable();
     // 占比图用全量数据（不受筛选影响），故在此渲染而非 renderTable 内
@@ -477,6 +496,7 @@ async function reloadMembers() {
   try {
     const data = await call("GET", "members", { group_id: state.membersGroupId });
     state.members = data.members || [];
+    state.defaults.member = data.defaults || {};
     const label = data.group_name
       ? `${data.group_name}（${data.group_id}）`
       : data.group_id;
@@ -495,13 +515,14 @@ function renderMembersBody() {
     return;
   }
   body.innerHTML = `<table><thead><tr>
-      <th>成员</th><th>调用</th><th>Token</th><th>操作</th>
+      <th>成员</th><th>调用</th><th>Token</th><th>额度恢复</th><th>操作</th>
     </tr></thead><tbody>${state.members
       .map(
         (r) => `<tr>
         <td>${entityCell(r.name, r.user_id, "", "user", r.has_override)}</td>
         <td>${meter(r.calls, r.quota.call_limit)}</td>
         <td>${meter(r.tokens, r.quota.token_limit)}</td>
+        <td>${resetCell(r.reset_in)}</td>
         <td>${[
           `<button type="button" class="mini-btn" data-mact="edit" data-u="${esc(r.user_id)}">配额</button>`,
           `<button type="button" class="mini-btn danger" data-mact="reset" data-u="${esc(r.user_id)}">重置</button>`,
@@ -509,6 +530,14 @@ function renderMembersBody() {
       </tr>`,
       )
       .join("")}</tbody></table>`;
+}
+
+// 额度恢复列：窗口内最早一条用量离开窗口的剩余时长（届时开始恢复额度）。
+// 无用量（reset_in<=0）显示「—」。
+function resetCell(resetIn) {
+  const secs = Number(resetIn) || 0;
+  if (secs <= 0) return `<span class="muted">—</span>`;
+  return `<span title="窗口内最早一次用量离开窗口的剩余时间，届时开始恢复额度">${fmtDuration(secs)}后</span>`;
 }
 
 $("#members-body").addEventListener("click", async (ev) => {
@@ -577,15 +606,42 @@ $("#remark-save").addEventListener("click", async () => {
 
 // ---------------------------------------------------------------- 配额编辑弹窗
 
-function findQuota(scope, g, u) {
-  if (scope === "group") return state.groups.find((r) => r.group_id === g)?.quota;
-  if (scope === "private") return state.users.find((r) => r.user_id === u)?.private_quota;
-  if (scope === "member") return state.members.find((r) => r.user_id === u)?.quota;
+function findRow(scope, g, u) {
+  if (scope === "group") return state.groups.find((r) => r.group_id === g);
+  if (scope === "private") return state.users.find((r) => r.user_id === u);
+  if (scope === "member") return state.members.find((r) => r.user_id === u);
   return null;
 }
 
+// 输入框占位：把某作用域的默认值提示给用户，留空即沿用该默认。
+function defaultHint(value) {
+  if (value === undefined || value === null) return "留空用默认";
+  return Number(value) < 0 ? "默认：不限" : `默认：${value}`;
+}
+
+// 备用模型下拉：首项「继承默认」（值为空，提交时后端按 null 处理 = 继承全局），
+// 其后为当前可用供应商；若覆盖里的供应商已不在列表（被删），仍补一项保留其值。
+function buildProviderOptions(currentId, defaultId) {
+  const inherit = `继承默认（${defaultId ? esc(defaultId) : "无"}）`;
+  const opts = [`<option value="" ${currentId == null ? "selected" : ""}>${inherit}</option>`];
+  let found = false;
+  for (const p of state.providers || []) {
+    if (currentId === p.id) found = true;
+    opts.push(
+      `<option value="${esc(p.id)}" ${currentId === p.id ? "selected" : ""}>${esc(p.label || p.id)}</option>`,
+    );
+  }
+  if (currentId != null && currentId !== "" && !found) {
+    opts.push(`<option value="${esc(currentId)}" selected>${esc(currentId)}（不在当前列表）</option>`);
+  }
+  return opts.join("");
+}
+
 function openQuotaModal(scope, g, u) {
-  const q = findQuota(scope, g, u) || {};
+  // 预填「单实体覆盖」原始值（无覆盖则留空），默认值改以占位符提示——
+  // 这样「留空=用默认」语义成立，也能为成员设置区别于默认的专属上限。
+  const ov = findRow(scope, g, u)?.override || null;
+  const def = state.defaults[scope] || {};
   const m = $("#modal");
   m.dataset.scope = scope;
   m.dataset.g = g;
@@ -594,10 +650,26 @@ function openQuotaModal(scope, g, u) {
     scope === "group" ? `群 ${g}` : scope === "private" ? `用户 ${u}` : `群 ${g} · 成员 ${u}`;
   $("#modal-title").textContent = "编辑配额";
   $("#modal-sub").textContent = label;
-  $("#m-calls").value = q.call_limit ?? "";
-  $("#m-tokens").value = q.token_limit ?? "";
-  $("#m-hours").value = "";
-  $("#m-enabled").checked = q.enabled !== false;
+  const calls = $("#m-calls");
+  const tokens = $("#m-tokens");
+  const hours = $("#m-hours");
+  calls.value = ov?.call_limit ?? "";
+  calls.placeholder = defaultHint(def.call_limit);
+  tokens.value = ov?.token_limit ?? "";
+  tokens.placeholder = defaultHint(def.token_limit);
+  hours.value = ov?.window_hours ?? "";
+  hours.placeholder = def.window_hours != null ? `默认：${def.window_hours}` : "留空用默认";
+  $("#m-fb-provider").innerHTML = buildProviderOptions(
+    ov?.fallback_provider_id ?? null,
+    def.fallback_provider_id,
+  );
+  const fbCalls = $("#m-fb-calls");
+  const fbTokens = $("#m-fb-tokens");
+  fbCalls.value = ov?.fallback_call_limit ?? "";
+  fbCalls.placeholder = defaultHint(def.fallback_call_limit);
+  fbTokens.value = ov?.fallback_token_limit ?? "";
+  fbTokens.placeholder = defaultHint(def.fallback_token_limit);
+  $("#m-enabled").checked = ov ? ov.enabled !== false : true;
   $("#modal-status").textContent = "";
   m.classList.remove("hidden");
 }
@@ -628,6 +700,10 @@ $("#m-save").addEventListener("click", async () => {
       token_limit: numOrNull($("#m-tokens").value),
       window_hours: numOrNull($("#m-hours").value),
       enabled: $("#m-enabled").checked,
+      // 空字符串 = 继承默认（后端按 null 处理）
+      fallback_provider_id: $("#m-fb-provider").value,
+      fallback_call_limit: numOrNull($("#m-fb-calls").value),
+      fallback_token_limit: numOrNull($("#m-fb-tokens").value),
     });
     closeQuotaModal();
     toast("配额已更新");
@@ -683,8 +759,14 @@ function renderConfigForm() {
       } else if (type === "int" || type === "float") {
         control = `<input type="number" id="${id}" value="${esc(val)}" ${type === "float" ? 'step="0.5"' : ""}/>`;
       } else if (Array.isArray(spec.options)) {
+        const labels = Array.isArray(spec.option_labels) ? spec.option_labels : null;
         control = `<select id="${id}">${spec.options
-          .map((o) => `<option value="${esc(o)}" ${o === val ? "selected" : ""}>${esc(o)}</option>`)
+          .map(
+            (o, i) =>
+              `<option value="${esc(o)}" ${o === val ? "selected" : ""}>${esc(
+                labels && labels[i] != null ? labels[i] : o,
+              )}</option>`,
+          )
           .join("")}</select>`;
       } else if (type === "list") {
         control = `<textarea id="${id}" placeholder="每行一个">${esc((val || []).join("\n"))}</textarea>`;
@@ -785,7 +867,18 @@ async function main() {
       '<p style="padding:24px;color:#8a92a3">请在 AstrBot WebUI 的插件页面内打开本页面。</p>';
     return;
   }
+  loadProviders();
   loadDashboard();
+}
+
+// 备用模型供应商列表：失败不阻塞主流程，仅置空（下拉只剩「继承默认」）。
+async function loadProviders() {
+  try {
+    const data = await call("GET", "providers");
+    state.providers = data.providers || [];
+  } catch (e) {
+    state.providers = [];
+  }
 }
 
 main();

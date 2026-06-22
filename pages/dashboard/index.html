@@ -84,6 +84,16 @@
         <label>时间窗口（小时）<small>(留空用全局默认)</small>
           <input id="m-hours" type="number" step="0.5" min="0" />
         </label>
+        <div class="divider">超限回退（备用模型）</div>
+        <label>备用模型 <small>(留空=继承默认)</small>
+          <select id="m-fb-provider"></select>
+        </label>
+        <label>备用·额外调用次数 <small>(留空用默认，0=调用不回退)</small>
+          <input id="m-fb-calls" type="number" min="0" />
+        </label>
+        <label>备用·额外 Token <small>(留空用默认，0=Token 不回退)</small>
+          <input id="m-fb-tokens" type="number" min="0" />
+        </label>
         <label class="row"><input id="m-enabled" type="checkbox" checked /> 启用对该实体的限制</label>
         <div class="modal-actions">
           <button type="button" id="m-clear" class="danger-btn">清除覆盖</button>

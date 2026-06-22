@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 
 from core.models import SCOPE_GROUP, SCOPE_MEMBER, SCOPE_PRIVATE, Override
 from core.storage import Storage
@@ -231,3 +232,54 @@ def test_timeseries_buckets_by_interval(tmp_path):
 
     series = _run(lambda: scenario())
     assert series == [(1000, 2, 30), (1200, 1, 5)]
+
+
+def test_override_roundtrip_fallback_fields(tmp_path):
+    async def scenario():
+        storage = await _fresh(tmp_path)
+        await storage.upsert_override(
+            Override(
+                scope=SCOPE_GROUP, group_id="g9", call_limit=10,
+                fallback_provider_id="prov_b", fallback_call_limit=5,
+                fallback_token_limit=100,
+            )
+        )
+        got = await storage.get_override(SCOPE_GROUP, "g9", "")
+        await storage.close()
+        return got
+
+    got = _run(lambda: scenario())
+    assert got.fallback_provider_id == "prov_b"
+    assert got.fallback_call_limit == 5
+    assert got.fallback_token_limit == 100
+
+
+def test_migrate_adds_fallback_columns_to_legacy_db(tmp_path):
+    # 模拟无回退列的旧库：初始化时应自动补列，旧行新列为 NULL（= 继承默认）。
+    db = tmp_path / "quota.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE overrides ("
+        " scope TEXT NOT NULL, group_id TEXT NOT NULL DEFAULT '',"
+        " user_id TEXT NOT NULL DEFAULT '', call_limit INTEGER, token_limit INTEGER,"
+        " window_hours REAL, enabled INTEGER NOT NULL DEFAULT 1,"
+        " updated_at INTEGER NOT NULL DEFAULT 0,"
+        " PRIMARY KEY (scope, group_id, user_id));"
+        " INSERT INTO overrides(scope, group_id, user_id, call_limit, enabled)"
+        " VALUES('group', 'g1', '', 7, 1);"
+    )
+    conn.commit()
+    conn.close()
+
+    async def scenario():
+        storage = Storage(db)
+        await storage.initialize()  # 触发迁移
+        got = await storage.get_override("group", "g1", "")
+        await storage.close()
+        return got
+
+    got = _run(lambda: scenario())
+    assert got.call_limit == 7
+    assert got.fallback_provider_id is None
+    assert got.fallback_call_limit is None
+    assert got.fallback_token_limit is None

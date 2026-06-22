@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS overrides (
     token_limit INTEGER,
     window_hours REAL,
     enabled INTEGER NOT NULL DEFAULT 1,
+    fallback_provider_id TEXT,
+    fallback_call_limit INTEGER,
+    fallback_token_limit INTEGER,
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (scope, group_id, user_id)
 );
@@ -83,8 +86,23 @@ class Storage:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(SCHEMA)
+        self._migrate(conn)
         conn.commit()
         self._conn = conn
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """为旧库补齐后续版本新增的列（ADD COLUMN 默认 NULL，语义=回落默认）。"""
+        existing = {
+            row[1] for row in conn.execute("PRAGMA table_info(overrides)").fetchall()
+        }
+        for column, decl in (
+            ("fallback_provider_id", "TEXT"),
+            ("fallback_call_limit", "INTEGER"),
+            ("fallback_token_limit", "INTEGER"),
+        ):
+            if column not in existing:
+                conn.execute(f"ALTER TABLE overrides ADD COLUMN {column} {decl}")
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -203,13 +221,17 @@ class Storage:
             conn.execute(
                 "INSERT INTO overrides"
                 " (scope, group_id, user_id, call_limit, token_limit, window_hours,"
-                "  enabled, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%s','now'))"
+                "  enabled, fallback_provider_id, fallback_call_limit,"
+                "  fallback_token_limit, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%s','now'))"
                 " ON CONFLICT(scope, group_id, user_id) DO UPDATE SET"
                 "  call_limit=excluded.call_limit,"
                 "  token_limit=excluded.token_limit,"
                 "  window_hours=excluded.window_hours,"
                 "  enabled=excluded.enabled,"
+                "  fallback_provider_id=excluded.fallback_provider_id,"
+                "  fallback_call_limit=excluded.fallback_call_limit,"
+                "  fallback_token_limit=excluded.fallback_token_limit,"
                 "  updated_at=excluded.updated_at",
                 [
                     ov.scope,
@@ -219,6 +241,9 @@ class Storage:
                     ov.token_limit,
                     ov.window_hours,
                     1 if ov.enabled else 0,
+                    ov.fallback_provider_id,
+                    ov.fallback_call_limit,
+                    ov.fallback_token_limit,
                 ],
             )
             conn.commit()
@@ -236,6 +261,12 @@ class Storage:
 
         return await self._run(op)
 
+    # 覆盖行的统一列序，供 get/list 复用。
+    _OVERRIDE_COLUMNS = (
+        "scope, group_id, user_id, call_limit, token_limit, window_hours, enabled,"
+        " fallback_provider_id, fallback_call_limit, fallback_token_limit"
+    )
+
     @staticmethod
     def _row_to_override(row: tuple[Any, ...]) -> Override:
         return Override(
@@ -246,6 +277,9 @@ class Storage:
             token_limit=row[4],
             window_hours=row[5],
             enabled=bool(row[6]),
+            fallback_provider_id=row[7],
+            fallback_call_limit=row[8],
+            fallback_token_limit=row[9],
         )
 
     async def get_override(
@@ -253,8 +287,7 @@ class Storage:
     ) -> Override | None:
         def op(conn: sqlite3.Connection) -> Override | None:
             row = conn.execute(
-                "SELECT scope, group_id, user_id, call_limit, token_limit,"
-                " window_hours, enabled FROM overrides"
+                f"SELECT {self._OVERRIDE_COLUMNS} FROM overrides"
                 " WHERE scope = ? AND group_id = ? AND user_id = ?",
                 [scope, group_id, user_id],
             ).fetchone()
@@ -267,8 +300,7 @@ class Storage:
             return [
                 self._row_to_override(r)
                 for r in conn.execute(
-                    "SELECT scope, group_id, user_id, call_limit, token_limit,"
-                    " window_hours, enabled FROM overrides"
+                    f"SELECT {self._OVERRIDE_COLUMNS} FROM overrides"
                 ).fetchall()
             ]
 

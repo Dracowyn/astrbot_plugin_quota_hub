@@ -232,10 +232,15 @@ button { font-family: inherit; }
 .status.ok { color: var(--accent-2); }
 .status.err { color: var(--danger); }
 
-.modal { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; z-index: 10; }
+/* padding 让弹窗在矮屏上不贴边；卡片自身限高并内部滚动，避免内容（含保存按钮）被裁掉 */
+.modal { position: fixed; inset: 0; padding: 16px; background: rgba(0, 0, 0, .6); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; z-index: 10; }
 .modal.hidden { display: none; }
-.modal-card { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 14px; padding: 22px; width: 380px; max-width: 92vw; box-shadow: var(--shadow-md); }
-.modal-card.wide { width: 680px; max-height: 80vh; overflow: auto; }
+/* 配额编辑可从成员弹窗内唤起，须叠在成员弹窗（z-index:10）之上；
+   确认弹窗再高一层，保证任何二次确认始终可见可点。 */
+#modal { z-index: 12; }
+#confirm-modal { z-index: 14; }
+.modal-card { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 14px; padding: 22px; width: 380px; max-width: 92vw; max-height: calc(100vh - 32px); overflow-y: auto; box-shadow: var(--shadow-md); }
+.modal-card.wide { width: 680px; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .modal-head h3 { margin: 0; }
 
@@ -256,9 +261,11 @@ button { font-family: inherit; }
 .modal-card label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; margin-top: 12px; }
 .modal-card label.row { flex-direction: row; align-items: center; gap: 8px; }
 .modal-card label small { color: var(--muted); font-weight: 400; }
-.modal-card input { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 9px; font-family: inherit; font-size: 13px; width: 100%; transition: border-color .12s; }
+.modal-card input,
+.modal-card select { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 9px; font-family: inherit; font-size: 13px; width: 100%; transition: border-color .12s; }
 .modal-card input[type="checkbox"] { width: auto; }
-.modal-card input:focus { outline: none; border-color: var(--accent); }
+.modal-card input:focus, .modal-card select:focus { outline: none; border-color: var(--accent); }
+.modal-card .divider { margin: 18px 0 2px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; font-weight: 600; color: var(--muted); }
 .modal-actions { display: flex; align-items: center; gap: 8px; margin-top: 18px; }
 .modal-actions .spacer { flex: 1; }
 

@@ -145,3 +145,67 @@ def test_decide_scopes_computes_reset_in():
     items = [("group", Quota(1, -1, 5), 1, 0, 1000.0)]
     d = quota.decide_scopes(items, 2000.0)
     assert d.blocked and d.reset_in == 17000.0
+
+
+# --- 回退（备用模型）---------------------------------------------------
+
+
+def test_resolve_quota_merges_fallback_fields():
+    defaults = Quota(
+        30, 1000, 5.0,
+        fallback_provider_id="g", fallback_call_limit=10, fallback_token_limit=20,
+    )
+    ov = Override(
+        scope="member", group_id="x", user_id="y",
+        fallback_provider_id="p2", fallback_call_limit=5,
+    )
+    merged = quota.resolve_quota(defaults, ov)
+    assert merged.fallback_provider_id == "p2"  # 覆盖
+    assert merged.fallback_call_limit == 5  # 覆盖
+    assert merged.fallback_token_limit == 20  # None → 回落默认
+
+
+def test_hard_quota_adds_budget_and_keeps_unlimited():
+    q = Quota(10, -1, 5, fallback_call_limit=5, fallback_token_limit=100)
+    hard = quota.hard_quota(q)
+    assert hard.call_limit == 15  # 10 + 5
+    assert hard.token_limit == -1  # 不限保持不限
+
+
+def test_decide_scopes_fallback_when_over_primary_within_hard():
+    # call_limit=2，回退额度 +3 → 硬上限 5；用量=2，第 3 次落在回退区间
+    q = Quota(2, -1, 5, fallback_provider_id="p2", fallback_call_limit=3)
+    d = quota.decide_scopes([("member", q, 2, 0, 1000.0)], 2000.0)
+    assert d.blocked is False
+    assert d.outcome == "fallback"
+    assert d.fallback_provider_id == "p2"
+    assert d.scope == "member" and d.metric == "calls" and d.limit == 2
+
+
+def test_decide_scopes_block_when_over_hard_limit():
+    q = Quota(2, -1, 5, fallback_provider_id="p2", fallback_call_limit=3)
+    d = quota.decide_scopes([("member", q, 5, 0, 1000.0)], 2000.0)  # 第 6 次 > 硬上限 5
+    assert d.blocked is True and d.outcome == "block"
+    assert d.metric == "calls" and d.limit == 5  # 硬上限
+
+
+def test_decide_scopes_block_when_over_primary_without_provider():
+    # 配了额度但无备用供应商 → 不能回退 → 超常规上限即拦截
+    q = Quota(2, -1, 5, fallback_provider_id="", fallback_call_limit=3)
+    d = quota.decide_scopes([("member", q, 2, 0, 1000.0)], 2000.0)
+    assert d.blocked is True and d.outcome == "block"
+
+
+def test_decide_scopes_block_takes_priority_over_fallback():
+    # 群在回退区间，但成员已超硬上限（额度 0）→ 整体拦截
+    grp = Quota(2, -1, 5, fallback_provider_id="p", fallback_call_limit=5)
+    mem = Quota(1, -1, 5, fallback_provider_id="p", fallback_call_limit=0)
+    items = [("group", grp, 3, 0, 1000.0), ("member", mem, 1, 0, 1000.0)]
+    d = quota.decide_scopes(items, 2000.0)
+    assert d.blocked is True and d.outcome == "block" and d.scope == "member"
+
+
+def test_decide_scopes_token_fallback_zone():
+    q = Quota(-1, 100, 5, fallback_provider_id="p", fallback_token_limit=50)  # 硬上限 150
+    d = quota.decide_scopes([("group", q, 0, 120, 1000.0)], 2000.0)
+    assert d.outcome == "fallback" and d.metric == "tokens" and d.limit == 100

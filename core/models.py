@@ -44,12 +44,20 @@ class ScopeKey:
 
 @dataclass(frozen=True)
 class Quota:
-    """某作用域解析后的有效配额。``-1`` 表示该指标不限。"""
+    """某作用域解析后的有效配额。``-1`` 表示该指标不限。
+
+    回退（备用模型）字段：达到常规上限后，若启用回退且备用供应商有效，则在
+    ``常规上限 + 回退额度`` 的「硬上限」之内改用备用模型继续放行；超过硬上限才拦截。
+    ``fallback_*_limit`` 为 ``0`` 表示该指标不启用回退（即硬上限=常规上限）。
+    """
 
     call_limit: int = UNLIMITED
     token_limit: int = UNLIMITED
     window_hours: float = 5.0
     enabled: bool = True
+    fallback_provider_id: str = ""
+    fallback_call_limit: int = 0
+    fallback_token_limit: int = 0
 
 
 @dataclass(frozen=True)
@@ -63,15 +71,28 @@ class Override:
     token_limit: int | None = None
     window_hours: float | None = None
     enabled: bool = True
+    fallback_provider_id: str | None = None
+    fallback_call_limit: int | None = None
+    fallback_token_limit: int | None = None
 
     @property
     def key(self) -> ScopeKey:
         return ScopeKey(self.scope, self.group_id, self.user_id)
 
 
+# 判定结果三态：正常放行 / 回退到备用模型 / 拦截。
+OUTCOME_NORMAL = "normal"
+OUTCOME_FALLBACK = "fallback"
+OUTCOME_BLOCK = "block"
+
+
 @dataclass(frozen=True)
 class Decision:
-    """一次拦截判定的结果。"""
+    """一次拦截判定的结果。
+
+    ``blocked`` 与 ``outcome == OUTCOME_BLOCK`` 等价（保留 ``blocked`` 以兼容旧用法）。
+    ``outcome == OUTCOME_FALLBACK`` 时 ``fallback_provider_id`` 给出应切换到的备用供应商。
+    """
 
     blocked: bool
     scope: str | None = None
@@ -80,6 +101,8 @@ class Decision:
     limit: int = 0
     window_hours: float = 0.0
     reset_in: float = 0.0
+    outcome: str = OUTCOME_NORMAL
+    fallback_provider_id: str = ""
 
 
 def normalize_id(value: object) -> str:

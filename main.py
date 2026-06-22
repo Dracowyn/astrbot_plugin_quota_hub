@@ -8,6 +8,7 @@ Token 双重限额。限流判定走内存聚合器（零数据库访问），�
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import time
 from pathlib import Path
@@ -29,6 +30,8 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
     from .api.routes import QuotaApiMixin
     from .core.aggregator import Aggregator
     from .core.models import (
+        OUTCOME_BLOCK,
+        OUTCOME_FALLBACK,
         SCOPE_GROUP,
         SCOPE_MEMBER,
         SCOPE_PRIVATE,
@@ -47,6 +50,8 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
     from api.routes import QuotaApiMixin
     from core.aggregator import Aggregator
     from core.models import (
+        OUTCOME_BLOCK,
+        OUTCOME_FALLBACK,
         SCOPE_GROUP,
         SCOPE_MEMBER,
         SCOPE_PRIVATE,
@@ -68,6 +73,23 @@ SECONDS_PER_DAY = 86400
 GROUP_NAME_REFRESH_INTERVAL = 600.0  # 经协议刷新群名的最小间隔（秒）
 MEMBER_NAME_TTL = 300.0  # 群成员昵称缓存有效期（秒）
 PROTOCOL_TIMEOUT = 10.0  # 协议调用超时（秒）
+
+# 超限措施：直接拦截 / 回退到备用模型继续。
+OVER_LIMIT_BLOCK = "block"
+OVER_LIMIT_FALLBACK = "fallback"
+VALID_OVER_LIMIT_ACTIONS = (OVER_LIMIT_BLOCK, OVER_LIMIT_FALLBACK)
+
+
+def _on_waiting_llm_request(priority: int):
+    """``on_waiting_llm_request`` 钩子装饰器；旧版 AstrBot 缺失时退化为普通方法。
+
+    回退切换依赖该钩子（须在供应商选择前写入 ``selected_provider``）。缺失时不注册
+    钩子、不在类定义期抛 ``AttributeError`` 拖垮整个插件加载，仅令回退切换失效。
+    """
+    deco = getattr(filter, "on_waiting_llm_request", None)
+    if deco is None:
+        return lambda fn: fn
+    return deco(priority=priority)
 
 HELP_TEXT = (
     "📊 配额中枢指令：\n"
@@ -120,6 +142,8 @@ class QuotaHub(QuotaApiMixin, Star):
         self._dirty_names: set[tuple[str, str]] = set()
         self._group_names_refreshed_at = 0.0
         self._member_name_cache: dict[str, tuple[float, dict[str, str]]] = {}
+        # 会话 → 上次回退提示时戳，用于「同一会话一个窗口内只提示一次」
+        self._fallback_notified: dict[str, float] = {}
 
         self._register_web_apis(PLUGIN_NAME)
 
@@ -184,6 +208,11 @@ class QuotaHub(QuotaApiMixin, Star):
                 await asyncio.sleep(MAINTENANCE_INTERVAL)
                 now = self._now()
                 self.aggregator.sweep(now, self._max_window_hours())
+                # 回退提示去重表：丢弃早于最大窗口的记录，避免无界增长
+                notice_cutoff = now - self._max_window_hours() * 3600
+                self._fallback_notified = {
+                    k: v for k, v in self._fallback_notified.items() if v >= notice_cutoff
+                }
                 await self._refresh_group_names()
                 await self._persist_names()
                 retention = int(self.config.get("retention_days", 30) or 0)
@@ -225,20 +254,102 @@ class QuotaHub(QuotaApiMixin, Star):
 
     def _defaults_for(self, scope: str) -> Quota:
         window = self._window_hours()
+        # 回退默认对三作用域统一（可被逐实体覆盖），随 quota 一并参与解析。
+        fb = dict(
+            fallback_provider_id=self._fallback_provider_id(),
+            fallback_call_limit=self._fallback_call_limit(),
+            fallback_token_limit=self._fallback_token_limit(),
+        )
         if scope == SCOPE_PRIVATE:
             return Quota(self._config_int("default_private_calls", 50),
-                         self._config_int("default_private_tokens", -1), window)
+                         self._config_int("default_private_tokens", -1), window, **fb)
         if scope == SCOPE_GROUP:
             return Quota(self._config_int("default_group_calls", 200),
-                         self._config_int("default_group_tokens", 1000000), window)
+                         self._config_int("default_group_tokens", 1000000), window, **fb)
         return Quota(self._config_int("default_member_calls", 30),
-                     self._config_int("default_member_tokens", -1), window)
+                     self._config_int("default_member_tokens", -1), window, **fb)
+
+    # --- 回退（备用模型）配置 -------------------------------------------
+
+    def _over_limit_action(self) -> str:
+        action = str(self.config.get("over_limit_action", OVER_LIMIT_BLOCK) or "").strip()
+        return action if action in VALID_OVER_LIMIT_ACTIONS else OVER_LIMIT_BLOCK
+
+    def _fallback_provider_id(self) -> str:
+        return str(self.config.get("fallback_provider_id", "") or "").strip()
+
+    def _fallback_call_limit(self) -> int:
+        return max(0, self._config_int("fallback_call_limit", 0))
+
+    def _fallback_token_limit(self) -> int:
+        return max(0, self._config_int("fallback_token_limit", 0))
+
+    def _fallback_provider_exists(self, provider_id: str) -> bool:
+        """供应商存在且支持对话（text_chat）才可作为备用模型。"""
+        if not provider_id:
+            return False
+        getter = getattr(self.context, "get_provider_by_id", None)
+        if not callable(getter):
+            return False
+        try:
+            provider = getter(provider_id)
+        except Exception:  # noqa: BLE001
+            return False
+        return provider is not None and hasattr(provider, "text_chat")
+
+    def _provider_options(self) -> list[dict[str, str]]:
+        """当前已加载、支持对话的供应商列表，供中台下拉选择备用模型。"""
+        options: list[dict[str, str]] = []
+        seen: set[str] = set()
+        getter = getattr(self.context, "get_all_providers", None)
+        providers = getter() if callable(getter) else []
+        for provider in providers or []:
+            if not hasattr(provider, "text_chat"):
+                continue
+            try:
+                meta = provider.meta()
+            except Exception:  # noqa: BLE001
+                continue
+            pid = str(getattr(meta, "id", "") or "").strip()
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            model = str(getattr(meta, "model", "") or "").strip()
+            ptype = str(getattr(meta, "type", "") or "").strip()
+            detail = " / ".join(x for x in (ptype, model) if x)
+            options.append({"id": pid, "label": f"{pid} - {detail}" if detail else pid})
+        return options
+
+    def _config_schema_for_page(self) -> dict[str, Any]:
+        """向页面 schema 注入备用供应商下拉选项（静态 schema 无法预知供应商）。"""
+        schema = copy.deepcopy(self._schema)
+        spec = schema.get("fallback_provider_id")
+        if isinstance(spec, dict):
+            options = self._provider_options()
+            spec["options"] = [""] + [o["id"] for o in options]
+            spec["option_labels"] = ["（不设置）"] + [o["label"] for o in options]
+        return schema
 
     def _resolve_quota(self, key: ScopeKey) -> Quota:
         quota = resolve_quota(self._defaults_for(key.scope), self._overrides.get(key))
-        if quota.window_hours <= 0:  # 防御：窗口 <=0 会变相停用限流
-            quota = Quota(quota.call_limit, quota.token_limit, self._window_hours(), quota.enabled)
+        if quota.window_hours <= 0:  # 防御：窗口 <=0 会驱逐全部用量、变相停用限流
+            quota = Quota(
+                quota.call_limit, quota.token_limit, self._window_hours(), quota.enabled,
+                quota.fallback_provider_id, quota.fallback_call_limit,
+                quota.fallback_token_limit,
+            )
         return quota
+
+    @staticmethod
+    def _strip_fallback(quota: Quota) -> Quota:
+        """清零回退字段，使硬上限=常规上限（超限即拦截）。"""
+        if not (
+            quota.fallback_provider_id
+            or quota.fallback_call_limit
+            or quota.fallback_token_limit
+        ):
+            return quota
+        return Quota(quota.call_limit, quota.token_limit, quota.window_hours, quota.enabled)
 
     def _save_config(self) -> None:
         save = getattr(self.config, "save_config", None)
@@ -276,6 +387,20 @@ class QuotaHub(QuotaApiMixin, Star):
         mode = result.get("enforcement_mode")
         if mode is not None and mode not in ("allowlist", "all"):
             raise ValueError("enforcement_mode 必须是 allowlist 或 all")
+        action = result.get("over_limit_action")
+        if action is not None and action not in VALID_OVER_LIMIT_ACTIONS:
+            raise ValueError("over_limit_action 必须是 block 或 fallback")
+        # 选择回退时校验备用供应商存在；部分更新时回落到已存配置值。
+        effective_action = action if action is not None else self._over_limit_action()
+        if effective_action == OVER_LIMIT_FALLBACK:
+            pid = str(
+                result.get("fallback_provider_id", self.config.get("fallback_provider_id", ""))
+                or ""
+            ).strip()
+            if not pid:
+                raise ValueError("选择「回退到备用模型」时必须指定备用模型供应商")
+            if not self._fallback_provider_exists(pid):
+                raise ValueError(f"未找到备用模型供应商：{pid}")
         return result
 
     def _apply_config(self, cfg: dict[str, Any]) -> None:
@@ -432,9 +557,20 @@ class QuotaHub(QuotaApiMixin, Star):
         return any(prefix and text.startswith(prefix) for prefix in prefixes)
 
     def _decide(self, keys: list[ScopeKey], now: float) -> Decision:
+        action_fallback = self._over_limit_action() == OVER_LIMIT_FALLBACK
+        provider_ok: dict[str, bool] = {}  # 单次判定内缓存供应商有效性
         items = []
         for key in keys:
             quota = self._resolve_quota(key)
+            # 回退额度仅在「全局开启回退 + 该实体备用供应商有效」时生效；否则清零→超限即拦截。
+            usable = action_fallback and bool(quota.fallback_provider_id)
+            if usable:
+                pid = quota.fallback_provider_id
+                if pid not in provider_ok:
+                    provider_ok[pid] = self._fallback_provider_exists(pid)
+                usable = provider_ok[pid]
+            if not usable:
+                quota = self._strip_fallback(quota)
             calls, tokens, oldest = self.aggregator.usage(key, now, quota.window_hours)
             items.append((key.scope, quota, calls, tokens, oldest))
         return decide_scopes(items, now)
@@ -445,6 +581,27 @@ class QuotaHub(QuotaApiMixin, Star):
         return origin.split(":", 1)[0] if ":" in origin else origin
 
     # --- 运行期拦截 -----------------------------------------------------
+
+    @_on_waiting_llm_request(priority=900)
+    async def _preselect_fallback(self, event: AstrMessageEvent) -> None:
+        """在 AstrBot 选择供应商之前预切换备用模型。
+
+        该钩子早于供应商选择触发（见 pipeline），是写入 ``selected_provider`` 唯一
+        生效的时机；``on_llm_request`` 时供应商已选定，改写已无效。
+        """
+        if not bool(self.config.get("enabled", True)):
+            return
+        if self._over_limit_action() != OVER_LIMIT_FALLBACK:
+            return
+        if self._is_skipped(event):
+            return
+        group_id = normalize_id(event.get_group_id())
+        user_id = normalize_id(event.get_sender_id())
+        if not user_id or not self._is_subject_to_limit(group_id, user_id):
+            return
+        decision = self._decide(scopes_for(group_id, user_id), self._now())
+        if decision.outcome == OUTCOME_FALLBACK and decision.fallback_provider_id:
+            event.set_extra("selected_provider", decision.fallback_provider_id)
 
     @filter.on_llm_request(priority=900)
     async def _enforce(self, event: AstrMessageEvent, req: Any) -> None:
@@ -463,8 +620,10 @@ class QuotaHub(QuotaApiMixin, Star):
         self._capture_names(event, group_id, user_id)
         keys = scopes_for(group_id, user_id)
         now = self._now()
+        # 此处重新判定（而非复用 _preselect_fallback 的结果）：本钩子是放行/拦截/记账的
+        # 权威判定点，以判定时刻的最新用量为准；预选钩子仅负责更早地切换供应商。
         decision = self._decide(keys, now)
-        if decision.blocked:
+        if decision.outcome == OUTCOME_BLOCK:
             if bool(self.config.get("send_block_message", True)):
                 template = str(self.config.get("block_message", "") or "")
                 try:
@@ -481,12 +640,45 @@ class QuotaHub(QuotaApiMixin, Star):
             )
             return
 
+        # 回退区间：供应商已在 on_waiting_llm_request 预切换，此处仅按需提示一次并照常记账。
+        if decision.outcome == OUTCOME_FALLBACK and decision.fallback_provider_id:
+            await self._maybe_send_fallback_notice(event, decision)
+            logger.info(
+                "quota_hub 超限回退 scope=%s metric=%s used=%s/%s provider=%s group=%s user=%s",
+                decision.scope, decision.metric, decision.used, decision.limit,
+                decision.fallback_provider_id, group_id, user_id,
+            )
+
         eid = self.aggregator.record_call(keys, now)
         model = str(getattr(req, "model", "") or "")
         self.writer.enqueue_insert(
             (eid, int(now), self._platform_of(event), group_id, user_id, 1, 0, model)
         )
         setattr(event, "_quota_hub_eid", eid)
+
+    async def _maybe_send_fallback_notice(
+        self, event: AstrMessageEvent, decision: Decision
+    ) -> None:
+        """切换到备用模型时在会话内提示——同一会话一个窗口内只提示一次。"""
+        if not bool(self.config.get("send_fallback_message", True)):
+            return
+        template = str(self.config.get("fallback_message", "") or "")
+        if not template:
+            return
+        origin = str(getattr(event, "unified_msg_origin", "") or "")
+        now = self._now()
+        # 冷却用触发作用域的实际窗口（可能被实体覆盖），而非全局默认窗口
+        window = (decision.window_hours or self._window_hours()) * 3600
+        if origin and now - self._fallback_notified.get(origin, 0.0) < window:
+            return
+        if origin:
+            self._fallback_notified[origin] = now
+        try:
+            await event.send(
+                MessageChain().message(format_block_message(template, decision))
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("quota_hub 发送回退提示失败: %s", exc)
 
     @filter.on_llm_response()
     async def _record_tokens(self, event: AstrMessageEvent, response: Any) -> None:

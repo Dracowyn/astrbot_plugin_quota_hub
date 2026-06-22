@@ -23,6 +23,7 @@ try:  # 部署时作为 data.plugins.<name>.api.routes 加载
         ScopeKey,
         normalize_id,
     )
+    from ..core.windows import reset_in_seconds
 except ImportError:  # 插件根目录在 sys.path 时的兜底
     from core.models import (
         SCOPE_GROUP,
@@ -34,6 +35,7 @@ except ImportError:  # 插件根目录在 sys.path 时的兜底
         ScopeKey,
         normalize_id,
     )
+    from core.windows import reset_in_seconds
 
 TOP_N = 20
 
@@ -78,6 +80,9 @@ def _serialize_quota(q: Quota) -> dict:
         "token_limit": q.token_limit,
         "window_hours": q.window_hours,
         "enabled": q.enabled,
+        "fallback_provider_id": q.fallback_provider_id,
+        "fallback_call_limit": q.fallback_call_limit,
+        "fallback_token_limit": q.fallback_token_limit,
     }
 
 
@@ -90,7 +95,18 @@ def _serialize_override(ov: Override) -> dict:
         "token_limit": ov.token_limit,
         "window_hours": ov.window_hours,
         "enabled": ov.enabled,
+        "fallback_provider_id": ov.fallback_provider_id,
+        "fallback_call_limit": ov.fallback_call_limit,
+        "fallback_token_limit": ov.fallback_token_limit,
     }
+
+
+def _opt_str(value: Any) -> str | None:
+    """空串视为「回落默认」(None)，否则取去空白后的字符串。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 class QuotaApiMixin:
@@ -110,6 +126,7 @@ class QuotaApiMixin:
             ("remark", self.api_set_remark, ["POST"], "设置备注"),
             ("lists", self.api_get_lists, ["GET"], "监控/白名单"),
             ("lists", self.api_save_lists, ["POST"], "保存名单"),
+            ("providers", self.api_providers, ["GET"], "可用模型供应商"),
             ("config", self.api_get_config, ["GET"], "获取配置"),
             ("config", self.api_save_config, ["POST"], "保存配置"),
         )
@@ -165,6 +182,7 @@ class QuotaApiMixin:
             rows = []
             for gid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_GROUP, gid, "")
+                ov = self._overrides.get(key)
                 rows.append(
                     {
                         "group_id": gid,
@@ -173,11 +191,18 @@ class QuotaApiMixin:
                         "calls": calls,
                         "tokens": tokens,
                         "quota": _serialize_quota(self._resolve_quota(key)),
-                        "has_override": key in self._overrides,
+                        "override": _serialize_override(ov) if ov else None,
+                        "has_override": ov is not None,
                     }
                 )
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
-            return _ok({"window_hours": window_hours, "groups": rows})
+            return _ok(
+                {
+                    "window_hours": window_hours,
+                    "defaults": _serialize_quota(self._defaults_for(SCOPE_GROUP)),
+                    "groups": rows,
+                }
+            )
         except Exception as exc:  # noqa: BLE001
             return _fail("获取群用量失败", exc)
 
@@ -192,6 +217,7 @@ class QuotaApiMixin:
             rows = []
             for uid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_PRIVATE, "", uid)
+                ov = self._overrides.get(key)
                 rows.append(
                     {
                         "user_id": uid,
@@ -199,11 +225,18 @@ class QuotaApiMixin:
                         "calls": calls,
                         "tokens": tokens,
                         "private_quota": _serialize_quota(self._resolve_quota(key)),
-                        "has_override": key in self._overrides,
+                        "override": _serialize_override(ov) if ov else None,
+                        "has_override": ov is not None,
                     }
                 )
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
-            return _ok({"window_hours": window_hours, "users": rows})
+            return _ok(
+                {
+                    "window_hours": window_hours,
+                    "defaults": _serialize_quota(self._defaults_for(SCOPE_PRIVATE)),
+                    "users": rows,
+                }
+            )
         except Exception as exc:  # noqa: BLE001
             return _fail("获取用户用量失败", exc)
 
@@ -212,8 +245,9 @@ class QuotaApiMixin:
             group_id = normalize_id(request.args.get("group_id"))
             if not group_id:
                 return _err("缺少 group_id")
+            now = self._now()
             window_hours = self._window_hours()
-            cutoff = self._now() - window_hours * 3600
+            cutoff = now - window_hours * 3600
             totals = {
                 u: (c, t)
                 for u, c, t in await self.storage.member_totals(group_id, cutoff)
@@ -230,6 +264,11 @@ class QuotaApiMixin:
             rows = []
             for uid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_MEMBER, group_id, uid)
+                ov = self._overrides.get(key)
+                quota = self._resolve_quota(key)
+                # 重置时间取内存聚合器（限流真值）中最早一条用量离开窗口的剩余秒数，
+                # 与拦截提示 / /quota me 中的「约 X 后恢复」口径一致。
+                _c, _t, oldest = self.aggregator.usage(key, now, quota.window_hours)
                 name = member_names.get(uid) or self._user_names.get(uid, "")
                 if member_names.get(uid):
                     self._remember_user_name(uid, member_names[uid])
@@ -239,8 +278,10 @@ class QuotaApiMixin:
                         "name": name,
                         "calls": calls,
                         "tokens": tokens,
-                        "quota": _serialize_quota(self._resolve_quota(key)),
-                        "has_override": key in self._overrides,
+                        "quota": _serialize_quota(quota),
+                        "override": _serialize_override(ov) if ov else None,
+                        "has_override": ov is not None,
+                        "reset_in": reset_in_seconds(oldest, now, quota.window_hours),
                     }
                 )
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
@@ -252,6 +293,7 @@ class QuotaApiMixin:
                     "group_name": self._group_names.get(group_id, ""),
                     "group_remark": self._group_remarks.get(group_id, ""),
                     "group_quota": _serialize_quota(self._resolve_quota(group_key)),
+                    "defaults": _serialize_quota(self._defaults_for(SCOPE_MEMBER)),
                     "members": rows,
                 }
             )
@@ -286,6 +328,15 @@ class QuotaApiMixin:
         window_hours = _opt_float(data.get("window_hours"))
         if window_hours is not None and window_hours <= 0:
             return _err("window_hours 必须大于 0")
+        fb_provider = _opt_str(data.get("fallback_provider_id"))
+        if fb_provider and not self._fallback_provider_exists(fb_provider):
+            return _err(f"未找到备用模型供应商：{fb_provider}")
+        fb_calls = _opt_int(data.get("fallback_call_limit"))
+        fb_tokens = _opt_int(data.get("fallback_token_limit"))
+        if (fb_calls is not None and fb_calls < 0) or (
+            fb_tokens is not None and fb_tokens < 0
+        ):
+            return _err("备用模型额外额度不能为负")
         ov = Override(
             scope=scope,
             group_id=group_id,
@@ -294,6 +345,9 @@ class QuotaApiMixin:
             token_limit=_opt_int(data.get("token_limit")),
             window_hours=window_hours,
             enabled=bool(data.get("enabled", True)),
+            fallback_provider_id=fb_provider,
+            fallback_call_limit=fb_calls,
+            fallback_token_limit=fb_tokens,
         )
         try:
             await self._set_override(ov)
@@ -380,8 +434,16 @@ class QuotaApiMixin:
 
     # --- 配置 -----------------------------------------------------------
 
+    async def api_providers(self) -> dict:
+        try:
+            return _ok({"providers": self._provider_options()})
+        except Exception as exc:  # noqa: BLE001
+            return _fail("获取模型供应商失败", exc)
+
     async def api_get_config(self) -> dict:
-        return _ok({"config": self._serialize_config(), "schema": self._schema})
+        return _ok(
+            {"config": self._serialize_config(), "schema": self._config_schema_for_page()}
+        )
 
     async def api_save_config(self) -> dict:
         data = await request.get_json(silent=True)
@@ -394,4 +456,6 @@ class QuotaApiMixin:
             self._apply_config(self._sanitize_config(raw))
         except ValueError as exc:
             return _err(str(exc))
-        return _ok({"config": self._serialize_config(), "schema": self._schema})
+        return _ok(
+            {"config": self._serialize_config(), "schema": self._config_schema_for_page()}
+        )
