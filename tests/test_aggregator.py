@@ -107,3 +107,15 @@ def test_sweep_purges_stale_pending_so_late_tokens_are_dropped():
     agg.add_tokens(eid, 50)
     assert agg.usage(PRIVATE, 1700, 100)[1] == 0
     assert agg.pending_count() == 0
+
+
+def test_rebuild_restores_evicted_usage():
+    """窗口调大后 rebuild 应回填此前按小窗口驱逐掉的用量。"""
+    agg = Aggregator()
+    agg.add_events([("g1", "u1", 1000, 40)])
+    # 以 1h 窗口查询触发驱逐（记录早于 cutoff），随后调大窗口也查不回来
+    assert agg.usage(GROUP, 1000 + 7200, 1) == (0, 0, None)
+    assert agg.usage(GROUP, 1000 + 7200, 5) == (0, 0, None)
+    agg.rebuild([("g1", "u1", 1000, 40)])
+    assert agg.usage(GROUP, 1000 + 7200, 5) == (1, 40, 1000)
+    assert agg.usage(MEMBER, 1000 + 7200, 5) == (1, 40, 1000)

@@ -47,6 +47,30 @@ def resolve_quota(defaults: Quota, override: Override | None) -> Quota:
     )
 
 
+def merge_override(existing: Override | None, new: Override) -> Override:
+    """把指令显式给出的字段并入既有覆盖，未给出的字段保留原值。
+
+    ``/quota set`` 只显式提供次数 / Token /（可选）窗口；覆盖表是整行 upsert，
+    直接写入会把中台配置的回退字段与停用状态清成默认，故写入前须合并。
+    """
+    if existing is None:
+        return new
+    return Override(
+        scope=new.scope,
+        group_id=new.group_id,
+        user_id=new.user_id,
+        call_limit=new.call_limit,
+        token_limit=new.token_limit,
+        window_hours=new.window_hours
+        if new.window_hours is not None
+        else existing.window_hours,
+        enabled=existing.enabled,
+        fallback_provider_id=existing.fallback_provider_id,
+        fallback_call_limit=existing.fallback_call_limit,
+        fallback_token_limit=existing.fallback_token_limit,
+    )
+
+
 def _add_budget(limit: int, budget: int) -> int:
     """常规上限叠加回退额度得到硬上限；``-1``（不限）或额度 <=0 时保持常规上限。"""
     if limit < 0 or budget <= 0:

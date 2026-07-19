@@ -209,3 +209,35 @@ def test_decide_scopes_token_fallback_zone():
     q = Quota(-1, 100, 5, fallback_provider_id="p", fallback_token_limit=50)  # 硬上限 150
     d = quota.decide_scopes([("group", q, 0, 120, 1000.0)], 2000.0)
     assert d.outcome == "fallback" and d.metric == "tokens" and d.limit == 100
+
+
+# --- merge_override ------------------------------------------------------
+
+
+def test_merge_override_without_existing_returns_new():
+    new = Override("group", "g1", "", call_limit=10, token_limit=100)
+    assert quota.merge_override(None, new) is new
+
+
+def test_merge_override_preserves_fallback_and_enabled():
+    """指令只显式给出次数/Token 时，中台配置的回退与停用状态不能被清掉。"""
+    existing = Override(
+        "group", "g1", "",
+        call_limit=5, token_limit=50, window_hours=8.0, enabled=False,
+        fallback_provider_id="backup", fallback_call_limit=3, fallback_token_limit=300,
+    )
+    new = Override("group", "g1", "", call_limit=10, token_limit=100)
+    merged = quota.merge_override(existing, new)
+    assert merged.call_limit == 10  # 显式字段生效
+    assert merged.token_limit == 100
+    assert merged.window_hours == 8.0  # 未显式给出 → 保留原值
+    assert merged.enabled is False
+    assert merged.fallback_provider_id == "backup"
+    assert merged.fallback_call_limit == 3
+    assert merged.fallback_token_limit == 300
+
+
+def test_merge_override_explicit_window_wins():
+    existing = Override("private", "", "u1", window_hours=8.0)
+    new = Override("private", "", "u1", call_limit=1, token_limit=2, window_hours=2.0)
+    assert quota.merge_override(existing, new).window_hours == 2.0

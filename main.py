@@ -42,7 +42,12 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
         normalize_id,
         scopes_for,
     )
-    from .core.quota import decide_scopes, format_block_message, resolve_quota
+    from .core.quota import (
+        decide_scopes,
+        format_block_message,
+        merge_override,
+        resolve_quota,
+    )
     from .core.storage import Storage
     from .core.windows import SECONDS_PER_DAY, window_cutoff
     from .core.writer import UsageWriter
@@ -62,7 +67,12 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
         normalize_id,
         scopes_for,
     )
-    from core.quota import decide_scopes, format_block_message, resolve_quota
+    from core.quota import (
+        decide_scopes,
+        format_block_message,
+        merge_override,
+        resolve_quota,
+    )
     from core.storage import Storage
     from core.windows import SECONDS_PER_DAY, window_cutoff
     from core.writer import UsageWriter
@@ -100,6 +110,7 @@ HELP_TEXT = (
     "  次数/Token 填 -1 表示不限，小时省略则用默认窗口\n"
     "/quota clear user|group|member <...> —— 删除覆盖\n"
     "/quota reset user|group|member <...> —— 清空当前窗口用量\n"
+    "  （reset member 会连带扣减全群共享用量；已固化的历史统计不受影响）\n"
     "/quota remark <群号> [备注] —— 设置/清除群备注\n"
     "/quota monitor add|del group|user <ID> —— 维护监控名单\n"
     "/quota exempt add|del group|user <ID> —— 维护白名单\n"
@@ -219,8 +230,14 @@ class QuotaHub(QuotaApiMixin, Star):
                 horizon = await self.storage.rollup_hourly(now)
                 retention = int(self.config.get("retention_days", 30) or 0)
                 if retention > 0:
+                    # 双护栏：不清仍在最大限流窗口内的明细（误配 retention < 窗口
+                    # 时保护重启恢复），也不清尚未固化进历史汇总的明细
                     await self.storage.purge_old(
-                        min(now - retention * SECONDS_PER_DAY, horizon)
+                        min(
+                            now - retention * SECONDS_PER_DAY,
+                            window_cutoff(now, self._max_window_hours()),
+                            horizon,
+                        )
                     )
                 history_retention = self._config_int("history_retention_days", 0)
                 if history_retention > 0:
@@ -373,26 +390,39 @@ class QuotaHub(QuotaApiMixin, Star):
 
     @staticmethod
     def _coerce(value: Any, type_str: str) -> Any:
-        try:
-            if type_str == "bool":
-                if isinstance(value, str):
-                    return value.strip().lower() in ("1", "true", "yes", "on")
-                return bool(value)
-            if type_str == "int":
-                return int(value)
-            if type_str == "float":
-                return float(value)
-            if type_str == "list":
-                return list(value) if isinstance(value, (list, tuple)) else []
-            return str(value)
-        except (TypeError, ValueError):
-            return value
+        """把提交值转换为 schema 声明类型；不合法时抛 ValueError/TypeError。
+
+        快速失败而非静默降级：坏类型静默通过会把垃圾值存进配置，list 类型
+        收到字符串若静默变 ``[]`` 甚至可能清空监控/白名单。
+        """
+        if type_str == "bool":
+            if isinstance(value, str):
+                return value.strip().lower() in ("1", "true", "yes", "on")
+            return bool(value)
+        if type_str == "int":
+            return int(value)
+        if type_str == "float":
+            return float(value)
+        if type_str == "list":
+            if isinstance(value, (list, tuple)):
+                return list(value)
+            raise ValueError("必须是数组")
+        return str(value)
 
     def _sanitize_config(self, raw: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, spec in self._schema.items():
             if key in raw:
-                result[key] = self._coerce(raw[key], spec.get("type", "string"))
+                type_str = spec.get("type", "string")
+                try:
+                    result[key] = self._coerce(raw[key], type_str)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f"配置项「{key}」的值不合法（应为 {type_str} 类型）"
+                    ) from None
+        window = result.get("window_hours")
+        if window is not None and window <= 0:
+            raise ValueError("window_hours 必须大于 0")
         mode = result.get("enforcement_mode")
         if mode is not None and mode not in ("allowlist", "all"):
             raise ValueError("enforcement_mode 必须是 allowlist 或 all")
@@ -420,8 +450,22 @@ class QuotaHub(QuotaApiMixin, Star):
     # --- 覆盖 / 重置 ----------------------------------------------------
 
     async def _set_override(self, ov: Override) -> None:
+        old = self._overrides.get(ov.key)
         await self.storage.upsert_override(ov)
         self._overrides[ov.key] = ov
+        # 专属窗口变更会改变该实体的有效窗口；内存驱逐不可逆，须从 DB 重建回填
+        if (old.window_hours if old else None) != ov.window_hours:
+            await self._rebuild_usage()
+
+    async def _rebuild_usage(self) -> None:
+        """从 DB 重建内存聚合器（窗口变更时调用，非热路径）。
+
+        聚合器的驱逐是破坏性的：窗口调大后，已按旧小窗口逐出的记录只在 DB 里
+        还有，不重建会导致限流偏松直到重启。先 flush 落盘队列避免漏掉在途事件。
+        """
+        await self.writer.flush()
+        cutoff = window_cutoff(self._now(), self._max_window_hours())
+        self.aggregator.rebuild(await self.storage.load_recent(cutoff))
 
     async def _set_remark(self, kind: str, entity_id: str, remark: str) -> None:
         await self.storage.set_remark(kind, entity_id, remark)
@@ -496,6 +540,8 @@ class QuotaHub(QuotaApiMixin, Star):
         cached = self._member_name_cache.get(group_id)
         if cached and now - cached[0] < MEMBER_NAME_TTL:
             return cached[1]
+        if not group_id.isdigit():  # 非数字群号（如 qq_official openid）走不了 OneBot
+            return cached[1] if cached else {}
         client = self._resolve_aiocqhttp_client()
         if client is None:
             return cached[1] if cached else {}
@@ -527,7 +573,10 @@ class QuotaHub(QuotaApiMixin, Star):
 
     async def _clear_override(self, scope: str, group_id: str, user_id: str) -> bool:
         deleted = await self.storage.delete_override(scope, group_id, user_id)
-        self._overrides.pop(ScopeKey(scope, group_id, user_id), None)
+        removed = self._overrides.pop(ScopeKey(scope, group_id, user_id), None)
+        # 删除带专属窗口的覆盖后该实体回落默认窗口，重建以对齐内存用量
+        if removed is not None and removed.window_hours is not None:
+            await self._rebuild_usage()
         return deleted
 
     async def _reset_entity(self, scope: str, group_id: str, user_id: str) -> None:
@@ -611,6 +660,8 @@ class QuotaHub(QuotaApiMixin, Star):
         decision = self._decide(scopes_for(group_id, user_id), self._now())
         if decision.outcome == OUTCOME_FALLBACK and decision.fallback_provider_id:
             event.set_extra("selected_provider", decision.fallback_provider_id)
+            # 记录预选结果，供 _enforce 对账：只有真正切换了供应商才发回退提示
+            event.set_extra("_quota_hub_preselected", decision.fallback_provider_id)
 
     @filter.on_llm_request(priority=900)
     async def _enforce(self, event: AstrMessageEvent, req: Any) -> None:
@@ -651,7 +702,18 @@ class QuotaHub(QuotaApiMixin, Star):
 
         # 回退区间：供应商已在 on_waiting_llm_request 预切换，此处仅按需提示一次并照常记账。
         if decision.outcome == OUTCOME_FALLBACK and decision.fallback_provider_id:
-            await self._maybe_send_fallback_notice(event, decision)
+            preselected = str(event.get_extra("_quota_hub_preselected") or "")
+            if preselected == decision.fallback_provider_id:
+                await self._maybe_send_fallback_notice(event, decision)
+            else:
+                # 预选未切换（旧版 AstrBot 缺钩子，或并发下两次判定间越过边界）：
+                # 本次实际仍用原供应商，不发「已切换」提示以免误导
+                logger.info(
+                    "quota_hub 回退判定未经预选生效 preselected=%s expected=%s"
+                    " group=%s user=%s",
+                    preselected or "-", decision.fallback_provider_id,
+                    group_id, user_id,
+                )
             logger.info(
                 "quota_hub 超限回退 scope=%s metric=%s used=%s/%s provider=%s group=%s user=%s",
                 decision.scope, decision.metric, decision.used, decision.limit,
@@ -790,10 +852,13 @@ class QuotaHub(QuotaApiMixin, Star):
         if ov.window_hours is not None and ov.window_hours <= 0:
             yield event.plain_result("小时必须大于 0")
             return
+        # 合并既有覆盖：只更新指令显式给出的字段，保留中台配置的回退与停用状态
+        ov = merge_override(self._overrides.get(ov.key), ov)
         await self._set_override(ov)
+        note = "" if ov.enabled else "\n⚠️ 该实体当前为「停用限制」状态（不限流），可在中台恢复"
         yield event.plain_result(
             f"✅ 已设置 {ov.scope} 覆盖：次数={ov.call_limit} Token={ov.token_limit}"
-            f" 窗口={ov.window_hours or '默认'}"
+            f" 窗口={ov.window_hours or '默认'}{note}"
         )
 
     @filter.permission_type(PermissionType.ADMIN)

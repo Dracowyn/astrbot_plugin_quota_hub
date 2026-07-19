@@ -139,6 +139,15 @@ class Aggregator:
                 bucket.calls += 1
                 bucket.tokens += tokens
 
+    def rebuild(self, events: Iterable[tuple[str, str, float, int]]) -> None:
+        """清空全部桶并从持久化事件重建（窗口调大后回填已被驱逐的历史用量）。
+
+        保留 ``_pending``：在途请求的 token 回填会落到旧桶对象上（已成孤儿，
+        不影响新状态），对应的 DB 侧回填不受影响。
+        """
+        self._buckets.clear()
+        self.add_events(events)
+
     # --- 维护 -----------------------------------------------------------
 
     def sweep(self, now: float, max_window_hours: float) -> None:

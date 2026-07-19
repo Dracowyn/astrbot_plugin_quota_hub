@@ -38,9 +38,6 @@ except ImportError:  # 插件根目录在 sys.path 时的兜底
     )
     from core.windows import SECONDS_PER_DAY, reset_in_seconds
 
-TOP_N = 20
-
-
 # AstrBot 标准响应信封：{status, message, data}。Dashboard bridge 在 status==ok 时把
 # data 字段直接 resolve 给前端，status==error 时以 message reject（见 plugin_page_bridge.js）。
 def _ok(data: Any = None) -> dict:
@@ -519,9 +516,14 @@ class QuotaApiMixin:
         if not isinstance(raw, dict):
             return _err("config 必须是 JSON 对象")
         try:
-            self._apply_config(self._sanitize_config(raw))
+            cfg = self._sanitize_config(raw)
         except ValueError as exc:
             return _err(str(exc))
+        old_window = self._window_hours()
+        self._apply_config(cfg)
+        # 全局窗口变更后从 DB 重建内存用量：内存驱逐不可逆，调大窗口须回填
+        if self._window_hours() != old_window:
+            await self._rebuild_usage()
         return _ok(
             {"config": self._serialize_config(), "schema": self._config_schema_for_page()}
         )
