@@ -31,6 +31,9 @@ function esc(s) {
 
 const fmt = (n) => Number(n || 0).toLocaleString("en-US");
 
+// 百万级以上缩写为 k/M 防止卡片/表格溢出，精确值由调用方放 title 悬停提示
+const numDisp = (n) => (Math.abs(Number(n) || 0) >= 1e6 ? fmtCompact(n) : fmt(n));
+
 // 秒数 → 中文可读时长，与后端 windows.format_duration 口径一致（如 2小时15分钟）。
 function fmtDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0));
@@ -60,14 +63,14 @@ async function call(method, endpoint, payload) {
 
 function meter(used, limit) {
   if (Number(limit) < 0) {
-    return `<div class="meter"><span class="num">${fmt(used)} · <span class="inf">∞</span></span></div>`;
+    return `<div class="meter"><span class="num" title="${fmt(used)}">${numDisp(used)} · <span class="inf">∞</span></span></div>`;
   }
   const lim = Number(limit);
   const pct = lim === 0 ? 100 : Math.min(100, (used / lim) * 100);
   const cls = pct >= 100 ? "full" : pct >= 80 ? "warn" : "";
   return `<div class="meter">
     <div class="track"><div class="fill ${cls}" style="width:${pct}%"></div></div>
-    <span class="num">${fmt(used)}/${fmt(lim)}</span>
+    <span class="num" title="${fmt(used)}/${fmt(lim)}">${numDisp(used)}/${numDisp(lim)}</span>
   </div>`;
 }
 
@@ -143,22 +146,32 @@ function card(label, value, opts = {}) {
   const unit = opts.unit ? `<span class="unit">${esc(opts.unit)}</span>` : "";
   const foot = opts.foot ? `<div class="foot">${esc(opts.foot)}</div>` : "";
   const cls = ["v", opts.small ? "small" : "", opts.tone || ""].filter(Boolean).join(" ");
+  const title = opts.title ? ` title="${esc(opts.title)}"` : "";
   return `<div class="card">
     <div class="k">${esc(label)}${help}</div>
-    <div class="${cls}">${esc(value)}${unit}</div>
+    <div class="${cls}"${title}>${esc(value)}${unit}</div>
     ${foot}
   </div>`;
+}
+
+// 数值卡片：百万级以上缩写展示（如 45.6M），悬停 title 提示精确值
+function numCard(label, n, opts = {}) {
+  const num = Number(n) || 0;
+  if (Math.abs(num) >= 1e6) {
+    return card(label, fmtCompact(num), { ...opts, title: fmt(num) });
+  }
+  return card(label, fmt(num), opts);
 }
 
 function renderCards(data) {
   const o = data.overview || {};
   const wh = data.window_hours;
   const cards = [
-    card(`近 ${wh}h 总调用`, fmt(o.total_calls), {
+    numCard(`近 ${wh}h 总调用`, o.total_calls, {
       unit: "次",
       help: `最近 ${wh} 小时（滚动窗口）内所有作用域的 LLM 调用次数合计。`,
     }),
-    card(`近 ${wh}h 总 Token`, fmt(o.total_tokens), {
+    numCard(`近 ${wh}h 总 Token`, o.total_tokens, {
       unit: "tk",
       help: `最近 ${wh} 小时内累计消耗的 Token（输入 + 输出）。`,
     }),
@@ -434,14 +447,14 @@ function renderHistCards(data) {
   const avg = (v) => (actDays ? Math.round(Number(v || 0) / actDays) : 0);
   const label = rangeLabel(data.days);
   const cards = [
-    card(`近 ${label}总调用`, fmt(t.calls), { unit: "次" }),
-    card(`近 ${label}总 Token`, fmt(t.tokens), { unit: "tk" }),
+    numCard(`近 ${label}总调用`, t.calls, { unit: "次" }),
+    numCard(`近 ${label}总 Token`, t.tokens, { unit: "tk" }),
   ];
   if (Number(data.days) > 1) {
     // 24 小时视图跨 1-2 个自然日，「日均」无意义，仅多日范围展示
     cards.push(
-      card("日均调用", fmt(avg(t.calls)), { unit: "次", foot: `按 ${actDays} 个活跃日计` }),
-      card("日均 Token", fmt(avg(t.tokens)), { unit: "tk", foot: `按 ${actDays} 个活跃日计` }),
+      numCard("日均调用", avg(t.calls), { unit: "次", foot: `按 ${actDays} 个活跃日计` }),
+      numCard("日均 Token", avg(t.tokens), { unit: "tk", foot: `按 ${actDays} 个活跃日计` }),
     );
   }
   cards.push(
