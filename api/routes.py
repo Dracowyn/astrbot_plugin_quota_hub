@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from quart import request
@@ -23,7 +24,7 @@ try:  # 部署时作为 data.plugins.<name>.api.routes 加载
         ScopeKey,
         normalize_id,
     )
-    from ..core.windows import reset_in_seconds
+    from ..core.windows import SECONDS_PER_DAY, reset_in_seconds
 except ImportError:  # 插件根目录在 sys.path 时的兜底
     from core.models import (
         SCOPE_GROUP,
@@ -35,7 +36,7 @@ except ImportError:  # 插件根目录在 sys.path 时的兜底
         ScopeKey,
         normalize_id,
     )
-    from core.windows import reset_in_seconds
+    from core.windows import SECONDS_PER_DAY, reset_in_seconds
 
 TOP_N = 20
 
@@ -116,6 +117,7 @@ class QuotaApiMixin:
     def _register_web_apis(self, plugin_name: str) -> None:
         api = (
             ("overview", self.api_overview, ["GET"], "概览统计"),
+            ("history", self.api_history, ["GET"], "历史统计"),
             ("groups", self.api_groups, ["GET"], "各群用量"),
             ("users", self.api_users, ["GET"], "各用户用量"),
             ("members", self.api_members, ["GET"], "群内成员用量"),
@@ -168,6 +170,62 @@ class QuotaApiMixin:
             )
         except Exception as exc:  # noqa: BLE001
             return _fail("获取概览失败", exc)
+
+    async def api_history(self) -> dict:
+        """长周期历史统计：小时级汇总（长期保留）+ 未固化明细合并口径。"""
+        try:
+            # 上限 3650 有意宽于 UI 暴露的 7/30/90/365，供脚本直连取更长范围
+            raw_days = _opt_int(request.args.get("days"))
+            days = 30 if raw_days is None else raw_days
+            days = min(max(days, 1), 3650)
+            now = self._now()
+            stats = await self.storage.history_stats(now - days * SECONDS_PER_DAY, now)
+            return _ok(
+                {
+                    "days": days,
+                    # 服务端本地时区的「今天」，供前端补零日历与后端日期串对齐
+                    "end_day": time.strftime("%Y-%m-%d", time.localtime(now)),
+                    "totals": stats["totals"],
+                    "daily": [
+                        {"day": d, "calls": c, "tokens": t}
+                        for d, c, t in stats["daily"]
+                    ],
+                    "top_groups": [
+                        {
+                            "group_id": g,
+                            "name": self._group_names.get(g, ""),
+                            "remark": self._group_remarks.get(g, ""),
+                            "calls": c,
+                            "tokens": t,
+                        }
+                        for g, c, t in stats["top_groups"]
+                    ],
+                    "top_users": [
+                        {
+                            "user_id": u,
+                            "name": self._user_names.get(u, ""),
+                            "calls": c,
+                            "tokens": t,
+                        }
+                        for u, c, t in stats["top_users"]
+                    ],
+                    "models": [
+                        {"model": m, "calls": c, "tokens": t}
+                        for m, c, t in stats["models"]
+                    ],
+                    "platforms": [
+                        {"platform": p, "calls": c, "tokens": t}
+                        for p, c, t in stats["platforms"]
+                    ],
+                    # weekday 为 SQLite %w 口径：0=周日 … 6=周六
+                    "heatmap": [
+                        {"weekday": w, "hour": h, "calls": c, "tokens": t}
+                        for w, h, c, t in stats["heatmap"]
+                    ],
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _fail("获取历史统计失败", exc)
 
     async def api_groups(self) -> dict:
         try:

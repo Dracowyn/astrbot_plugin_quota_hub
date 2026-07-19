@@ -7,6 +7,29 @@
 
 ## [未发布]
 
+## [0.3.0] - 2026-07-19
+
+### 新增
+
+- **历史数据统计**：在受 `retention_days` 约束的逐条明细之外，新增**小时级汇总表
+  `usage_hourly` 长期保留**（`history_retention_days` 配置保留天数，`0`=永久，默认永久，
+  存储开销极小）。维护循环把「已关账」的整点小时从明细聚合固化（幂等重算水位小时，
+  吸收迟到的 token 回填）；明细清理以固化水位线为护栏，保证未固化数据不会先被清掉。
+  - **数据中台新增「历史统计」TAB**：7/30/90/365 天时间范围切换；概览卡片（总量 / 日均 /
+    活跃群 / 活跃用户）；每日用量趋势（单轴柱状，Token / 调用指标切换）；群 / 用户
+    Top 10 排行（横向条形）；模型 / 平台用量分布（环形图）；周几 × 小时的 7×24
+    时段热力图。历史查询自动合并「已固化汇总 + 水位线之后的实时明细」，统计到当前时刻。
+  - **`/quota stats [天数]`**：带天数（1-365）时输出历史统计文字版（总量、日均、
+    活跃数、Top 群、Top 模型），群名优先显示备注。
+  - 新增 `GET history` 接口（`days` 参数），返回 totals / daily / top_groups /
+    top_users / models / platforms / heatmap / end_day（服务端本地时区的「今天」，
+    供前端补零日历对齐）。
+
+### 数据库
+
+- 新增 `usage_hourly` 表（主键 `hour_ts + platform + group_id + user_id + model`）
+  及 `group_id` / `user_id` 维度索引；旧库初始化时自动建表，无需迁移。
+
 ## [0.2.0] - 2026-06-22
 
 ### 新增
@@ -74,5 +97,7 @@
 
 - 内置 `.gitignore` 排除运行时 `data/`（含 SQLite 数据库与主框架配置）、`*.db`、缓存等，避免敏感数据误入版本库。
 
-[未发布]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.1.0...HEAD
+[未发布]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/releases/tag/v0.1.0

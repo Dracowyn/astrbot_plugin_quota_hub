@@ -15,6 +15,8 @@ const state = {
   // 各作用域的默认配额（用作配额编辑弹窗的占位提示），随对应列表接口返回刷新
   defaults: { group: {}, private: {}, member: {} },
   providers: [], // 可用聊天模型供应商 [{id,label}]，供回退模型下拉
+  // 历史统计页：时间范围 / 指标 / 排行与分布的视图切换 / 最近一次接口数据
+  history: { days: 30, metric: "tokens", top: "groups", share: "models", data: null },
 };
 
 // ---------------------------------------------------------------- 工具
@@ -198,7 +200,14 @@ const DIST_PALETTE = [
   "#13b5b1", "#e8694a", "#3aa0ff", "#f2a93b", "#6c7686",
 ];
 
-const CHART_SELECTORS = ["#chart-trend", "#chart-dist"];
+const CHART_SELECTORS = [
+  "#chart-trend",
+  "#chart-dist",
+  "#chart-hist-trend",
+  "#chart-hist-top",
+  "#chart-hist-share",
+  "#chart-hist-heat",
+];
 const chartReady = () => typeof window.echarts !== "undefined";
 
 // 复用同容器已有实例（getInstanceByDom），避免每次刷新都 dispose+init 整块 canvas；
@@ -374,6 +383,331 @@ function renderDist(rows, view) {
     true,
   );
 }
+
+// ---------------------------------------------------------------- 历史统计
+
+const WEEK_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+// 后端 weekday 为 SQLite %w 口径（0=周日…6=周六）→ 显示行序（周一在上）
+const rowOfW = (w) => (w + 6) % 7;
+// 时段热力的单色系深浅渐变（暗底：由暗到亮表示由少到多）
+const HEAT_RAMP = ["#1d2637", "#31518f", "#5b8def"];
+
+let histReqSeq = 0; // 递增序号：丢弃过期响应，防止快速切换范围时旧响应覆盖新数据
+
+async function loadHistory(days = state.history.days) {
+  const seq = ++histReqSeq;
+  try {
+    const data = await call("GET", "history", { days });
+    if (seq !== histReqSeq) return; // 已有更新的请求在途/完成，本响应作废
+    state.history.days = days;
+    state.history.data = data;
+    renderHistory();
+  } catch (e) {
+    if (seq === histReqSeq) syncHistRange(); // 失败回滚分段控件到当前生效范围
+    toast(e.message, true);
+  }
+}
+
+// 让 #hist-range 的选中态与 state.history.days 保持一致（请求失败时回滚用）
+function syncHistRange() {
+  document.querySelectorAll("#hist-range .seg-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.days) === state.history.days);
+  });
+}
+
+function renderHistory() {
+  const data = state.history.data;
+  if (!data) return;
+  renderHistCards(data);
+  renderHistTrend(data);
+  renderHistTop(data);
+  renderHistShare(data);
+  renderHistHeat(data);
+}
+
+function renderHistCards(data) {
+  const t = data.totals || {};
+  const actDays = Number(t.active_days) || 0;
+  const avg = (v) => (actDays ? Math.round(Number(v || 0) / actDays) : 0);
+  $("#hist-cards").innerHTML = [
+    card(`近 ${data.days} 天总调用`, fmt(t.calls), { unit: "次" }),
+    card(`近 ${data.days} 天总 Token`, fmt(t.tokens), { unit: "tk" }),
+    card("日均调用", fmt(avg(t.calls)), { unit: "次", foot: `按 ${actDays} 个活跃日计` }),
+    card("日均 Token", fmt(avg(t.tokens)), { unit: "tk", foot: `按 ${actDays} 个活跃日计` }),
+    card("活跃群", fmt(t.active_groups), { unit: "个", foot: "时段内有用量的群" }),
+    card("活跃用户", fmt(t.active_users), { unit: "人", foot: "时段内有用量的人" }),
+  ].join("");
+  $("#hist-note").textContent = "小时级汇总 + 实时明细，日期按服务端本地时区";
+}
+
+// 把稀疏的按日序列补零成连续 N 天。以服务端下发的 end_day 为锚点做纯日历运算
+// （正午 UTC 步进，与浏览器时区无关），保证生成的键与服务端本地时区的日期串对齐。
+function fillDaily(daily, days, endDay) {
+  const rows = daily || [];
+  const map = new Map(rows.map((d) => [d.day, d]));
+  const anchor = endDay || (rows.length ? rows[rows.length - 1].day : null);
+  if (!anchor) return [];
+  const end = new Date(`${anchor}T12:00:00Z`);
+  const out = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const key = new Date(end.getTime() - i * 86400000).toISOString().slice(0, 10);
+    const row = map.get(key);
+    out.push({ day: key, calls: row ? row.calls : 0, tokens: row ? row.tokens : 0 });
+  }
+  return out;
+}
+
+// 每日趋势：单轴柱状，指标由顶部 Token/调用 切换，tooltip 恒给双指标
+function renderHistTrend(data) {
+  const legend = $("#hist-trend-legend");
+  if (!chartReady()) { setChartEmpty("#chart-hist-trend", "图表库未加载"); legend.textContent = ""; return; }
+  const daily = fillDaily(data.daily, data.days, data.end_day);
+  if (!daily.some((d) => d.calls > 0 || d.tokens > 0)) {
+    setChartEmpty("#chart-hist-trend", "该时段暂无用量数据");
+    legend.textContent = "";
+    return;
+  }
+  showChart("#chart-hist-trend");
+  const metric = state.history.metric;
+  const values = daily.map((d) => Number(d[metric] || 0));
+  legend.textContent = `单日峰值 ${fmt(Math.max(...values))}${metric === "tokens" ? " token" : " 次"}`;
+  getChart("#chart-hist-trend").setOption(
+    {
+      backgroundColor: "transparent",
+      textStyle: { fontFamily: "inherit" },
+      grid: { left: 8, right: 8, top: 18, bottom: 6, containLabel: true },
+      tooltip: {
+        trigger: "axis", confine: true, backgroundColor: CC.panel2,
+        borderColor: CC.border, textStyle: { color: CC.text, fontSize: 12 },
+        formatter: (ps) => {
+          const d = daily[ps[0].dataIndex];
+          return `${esc(d.day)}<br/>调用 ${fmt(d.calls)}<br/>Token ${fmt(d.tokens)}`;
+        },
+      },
+      xAxis: {
+        type: "category", data: daily.map((d) => d.day.slice(5)), boundaryGap: true,
+        axisLine: { lineStyle: { color: CC.border } }, axisTick: { show: false },
+        axisLabel: { color: CC.muted, fontSize: 11, hideOverlap: true },
+      },
+      yAxis: {
+        type: "value",
+        splitLine: { lineStyle: { color: CC.border, type: "dashed" } },
+        axisLabel: { color: CC.muted, fontSize: 11, formatter: fmtCompact },
+      },
+      series: [
+        {
+          name: metric === "tokens" ? "Token" : "调用",
+          type: "bar", data: values, barMaxWidth: 16,
+          itemStyle: {
+            color: metric === "tokens" ? CC.accent : CC.accent2,
+            borderRadius: [3, 3, 0, 0],
+          },
+        },
+      ],
+    },
+    true,
+  );
+}
+
+// 用量排行：Top 10 横向条形，群/用户切换，数值直接标注在条尾
+function renderHistTop(data) {
+  if (!chartReady()) { setChartEmpty("#chart-hist-top", "图表库未加载"); return; }
+  const view = state.history.top;
+  const rows = (view === "groups" ? data.top_groups : data.top_users) || [];
+  const idField = view === "groups" ? "group_id" : "user_id";
+  const metric = state.history.metric;
+  const ranked = rows
+    .filter((r) => Number(r[metric]) > 0)
+    .sort((a, b) => Number(b[metric]) - Number(a[metric]))
+    .slice(0, 10);
+  if (!ranked.length) { setChartEmpty("#chart-hist-top", "该时段暂无用量数据"); return; }
+  showChart("#chart-hist-top");
+  const clip = (s) => { s = String(s || ""); return s.length > 8 ? s.slice(0, 8) + "…" : s; };
+  getChart("#chart-hist-top").setOption(
+    {
+      backgroundColor: "transparent",
+      textStyle: { fontFamily: "inherit" },
+      grid: { left: 8, right: 46, top: 8, bottom: 6, containLabel: true },
+      tooltip: {
+        trigger: "item", confine: true, backgroundColor: CC.panel2,
+        borderColor: CC.border, textStyle: { color: CC.text, fontSize: 12 },
+        formatter: (p) => {
+          const r = ranked[p.dataIndex];
+          const nm = r.remark || r.name || r[idField];
+          return `${esc(nm)}（${esc(r[idField])}）<br/>调用 ${fmt(r.calls)}<br/>Token ${fmt(r.tokens)}`;
+        },
+      },
+      xAxis: {
+        type: "value",
+        splitLine: { lineStyle: { color: CC.border, type: "dashed" } },
+        axisLabel: { color: CC.muted, fontSize: 11, formatter: fmtCompact },
+      },
+      yAxis: {
+        type: "category", inverse: true,
+        data: ranked.map((r) => clip(r.remark || r.name || r[idField])),
+        axisLine: { lineStyle: { color: CC.border } }, axisTick: { show: false },
+        axisLabel: { color: CC.muted, fontSize: 11 },
+      },
+      series: [
+        {
+          name: metric === "tokens" ? "Token" : "调用",
+          type: "bar", data: ranked.map((r) => Number(r[metric])), barMaxWidth: 14,
+          itemStyle: { color: CC.accent, borderRadius: [0, 3, 3, 0] },
+          label: {
+            show: true, position: "right", color: CC.muted, fontSize: 11,
+            formatter: (p) => fmtCompact(p.value),
+          },
+        },
+      ],
+    },
+    true,
+  );
+}
+
+// 用量分布：模型/平台 Top 8 环形图（与中台占比图同一套样式），其余并入「其他」
+function renderHistShare(data) {
+  if (!chartReady()) { setChartEmpty("#chart-hist-share", "图表库未加载"); return; }
+  const view = state.history.share;
+  const rows = (view === "models" ? data.models : data.platforms) || [];
+  const idField = view === "models" ? "model" : "platform";
+  const metric = state.history.metric;
+  const metricLabel = metric === "tokens" ? "Token" : "调用";
+  const ranked = rows
+    .map((r) => ({ name: String(r[idField] || "（未知）"), value: Number(r[metric] || 0) }))
+    .filter((r) => r.value > 0)
+    .sort((a, b) => b.value - a.value);
+  if (!ranked.length) { setChartEmpty("#chart-hist-share", "该时段暂无用量数据"); return; }
+  showChart("#chart-hist-share");
+  const TOP = 8;
+  const items = ranked.slice(0, TOP).map((r, i) => ({
+    ...r,
+    itemStyle: { color: DIST_PALETTE[i % DIST_PALETTE.length] },
+  }));
+  const rest = ranked.slice(TOP).reduce((s, r) => s + r.value, 0);
+  if (rest > 0) items.push({ name: "其他", value: rest, itemStyle: { color: CC.muted } });
+  const total = ranked.reduce((s, r) => s + r.value, 0);
+  const clip = (s) => { s = String(s || ""); return s.length > 14 ? s.slice(0, 14) + "…" : s; };
+  getChart("#chart-hist-share").setOption(
+    {
+      backgroundColor: "transparent",
+      textStyle: { fontFamily: "inherit" },
+      tooltip: {
+        trigger: "item", confine: true, backgroundColor: CC.panel2,
+        borderColor: CC.border, textStyle: { color: CC.text, fontSize: 12 },
+        formatter: (p) => `${esc(p.name)}<br/>${metricLabel} ${fmt(p.value)} (${p.percent}%)`,
+      },
+      legend: {
+        type: "scroll", orient: "horizontal", left: "center", bottom: 0, icon: "circle",
+        itemWidth: 9, itemHeight: 9, textStyle: { color: CC.muted, fontSize: 11 },
+        pageTextStyle: { color: CC.muted }, pageIconColor: CC.accent,
+        pageIconInactiveColor: CC.border, formatter: clip,
+      },
+      title: {
+        text: fmtCompact(total), subtext: `总${metricLabel}`,
+        left: "center", top: "40%", textAlign: "center",
+        textStyle: { fontSize: 20, color: CC.text },
+        subtextStyle: { fontSize: 11, color: CC.muted },
+      },
+      series: [
+        {
+          type: "pie", radius: ["48%", "70%"], center: ["50%", "45%"], avoidLabelOverlap: true,
+          itemStyle: { borderColor: CC.panel, borderWidth: 2, borderRadius: 4 },
+          label: { show: false }, labelLine: { show: false }, data: items,
+        },
+      ],
+    },
+    true,
+  );
+}
+
+// 时段热力：周几 × 小时的调用分布，7×24 补零成完整网格
+function renderHistHeat(data) {
+  if (!chartReady()) { setChartEmpty("#chart-hist-heat", "图表库未加载"); return; }
+  const cells = data.heatmap || [];
+  if (!cells.some((c) => Number(c.calls) > 0)) {
+    setChartEmpty("#chart-hist-heat", "该时段暂无用量数据");
+    return;
+  }
+  showChart("#chart-hist-heat");
+  const byKey = new Map(cells.map((c) => [`${c.weekday}-${c.hour}`, c]));
+  const seriesData = [];
+  const tokensAt = new Map();
+  for (let w = 0; w < 7; w++) {
+    for (let h = 0; h < 24; h++) {
+      const c = byKey.get(`${w}-${h}`);
+      seriesData.push([h, rowOfW(w), c ? Number(c.calls) : 0]);
+      tokensAt.set(`${rowOfW(w)}-${h}`, c ? Number(c.tokens) : 0);
+    }
+  }
+  const maxCalls = Math.max(1, ...cells.map((c) => Number(c.calls) || 0));
+  getChart("#chart-hist-heat").setOption(
+    {
+      backgroundColor: "transparent",
+      textStyle: { fontFamily: "inherit" },
+      grid: { left: 8, right: 8, top: 8, bottom: 44, containLabel: true },
+      tooltip: {
+        confine: true, backgroundColor: CC.panel2, borderColor: CC.border,
+        textStyle: { color: CC.text, fontSize: 12 },
+        formatter: (p) => {
+          const [h, row, calls] = p.value;
+          const tk = tokensAt.get(`${row}-${h}`) || 0;
+          return `${WEEK_LABELS[row]} ${String(h).padStart(2, "0")}:00<br/>调用 ${fmt(calls)}<br/>Token ${fmt(tk)}`;
+        },
+      },
+      xAxis: {
+        type: "category", data: Array.from({ length: 24 }, (_, i) => i),
+        axisLine: { lineStyle: { color: CC.border } }, axisTick: { show: false },
+        axisLabel: { color: CC.muted, fontSize: 10, interval: 2 },
+      },
+      yAxis: {
+        type: "category", data: WEEK_LABELS,
+        axisLine: { lineStyle: { color: CC.border } }, axisTick: { show: false },
+        axisLabel: { color: CC.muted, fontSize: 11 },
+      },
+      visualMap: {
+        min: 0, max: maxCalls, calculable: false, orient: "horizontal",
+        left: "center", bottom: 0, itemWidth: 10, itemHeight: 90,
+        textStyle: { color: CC.muted, fontSize: 10 },
+        inRange: { color: HEAT_RAMP },
+      },
+      series: [
+        {
+          type: "heatmap", data: seriesData,
+          itemStyle: { borderColor: CC.panel, borderWidth: 2, borderRadius: 3 },
+          emphasis: { itemStyle: { borderColor: CC.accent } },
+        },
+      ],
+    },
+    true,
+  );
+}
+
+// 历史页的四组切换：时间范围重新拉取；指标 / 排行视图 / 分布视图仅本地重绘
+function bindSeg(sel, onPick) {
+  $(sel).addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".seg-btn");
+    if (!btn) return;
+    $(sel).querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    onPick(btn.dataset);
+  });
+}
+bindSeg("#hist-range", (d) => {
+  // 不提前写 state：请求成功才提交 days，失败由 syncHistRange 回滚选中态
+  loadHistory(Number(d.days) || 30);
+});
+bindSeg("#hist-metric", (d) => {
+  state.history.metric = d.metric === "calls" ? "calls" : "tokens";
+  renderHistory();
+});
+bindSeg("#hist-top-view", (d) => {
+  state.history.top = d.top === "users" ? "users" : "groups";
+  if (state.history.data) renderHistTop(state.history.data);
+});
+bindSeg("#hist-share-view", (d) => {
+  state.history.share = d.share === "platforms" ? "platforms" : "models";
+  if (state.history.data) renderHistShare(state.history.data);
+});
 
 // ---------------------------------------------------------------- 主表格（群 / 人）
 
@@ -829,18 +1163,17 @@ document.querySelectorAll(".tab").forEach((tab) => {
     const name = tab.dataset.tab;
     $(`#tab-${name}`).classList.add("active");
     if (name === "config") loadConfig();
+    // 历史页在切入时拉取/重绘；已存在的实例在隐藏期间可能错过窗口 resize，补一次
+    else if (name === "history") { loadHistory(); requestAnimationFrame(resizeCharts); }
     // 图表在隐藏面板里 init 会得到 0 宽，切回中台时重新 resize 以撑满容器
     else requestAnimationFrame(resizeCharts);
   });
 });
 
-document.querySelectorAll(".seg-btn").forEach((b) => {
-  b.addEventListener("click", () => {
-    document.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    state.view = b.dataset.view;
-    loadTable();
-  });
+// 限定作用域在数据中台的群/人切换容器内，避免影响历史统计页的分段控件
+bindSeg("#view-seg", (d) => {
+  state.view = d.view === "users" ? "users" : "groups";
+  loadTable();
 });
 
 $("#filter").addEventListener("input", (ev) => {
@@ -851,6 +1184,8 @@ $("#filter").addEventListener("input", (ev) => {
 $("#refresh").addEventListener("click", async () => {
   if ($("#tab-config").classList.contains("active")) {
     await loadConfig();
+  } else if ($("#tab-history").classList.contains("active")) {
+    await loadHistory();
   } else {
     await loadDashboard();
   }

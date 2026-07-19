@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import SCOPE_GROUP, SCOPE_MEMBER, SCOPE_PRIVATE, Override
+from .storage_history import HISTORY_SCHEMA, HistoryStorageMixin
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_events (
@@ -68,7 +69,7 @@ def _scope_predicate(scope: str, group_id: str, user_id: str) -> tuple[str, list
     raise ValueError(f"未知作用域: {scope}")
 
 
-class Storage:
+class Storage(HistoryStorageMixin):
     def __init__(self, db_path: str | Path) -> None:
         self._path = str(db_path)
         self._conn: sqlite3.Connection | None = None
@@ -86,6 +87,7 @@ class Storage:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(SCHEMA)
+        conn.executescript(HISTORY_SCHEMA)
         self._migrate(conn)
         conn.commit()
         self._conn = conn

@@ -16,6 +16,7 @@
       </div>
       <nav class="tabs">
         <button type="button" class="tab active" data-tab="dashboard">数据中台</button>
+        <button type="button" class="tab" data-tab="history">历史统计</button>
         <button type="button" class="tab" data-tab="config">配置</button>
       </nav>
       <button type="button" id="refresh" class="ghost-btn" title="刷新">↻ 刷新</button>
@@ -47,13 +48,73 @@
 
         <div class="panel">
           <div class="panel-head">
-            <div class="seg">
+            <div class="seg" id="view-seg">
               <button type="button" class="seg-btn active" data-view="groups">按群</button>
               <button type="button" class="seg-btn" data-view="users">按人</button>
             </div>
             <input id="filter" class="filter" type="search" placeholder="筛选 ID…" />
           </div>
           <div id="table-wrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- ===================== 历史统计 ===================== -->
+      <section id="tab-history" class="tab-panel">
+        <div class="hist-head">
+          <div class="seg" id="hist-range">
+            <button type="button" class="seg-btn" data-days="7">7 天</button>
+            <button type="button" class="seg-btn active" data-days="30">30 天</button>
+            <button type="button" class="seg-btn" data-days="90">90 天</button>
+            <button type="button" class="seg-btn" data-days="365">365 天</button>
+          </div>
+          <div class="seg" id="hist-metric">
+            <button type="button" class="seg-btn active" data-metric="tokens">Token</button>
+            <button type="button" class="seg-btn" data-metric="calls">调用</button>
+          </div>
+          <span id="hist-note" class="muted"></span>
+        </div>
+
+        <div id="hist-cards" class="cards"></div>
+
+        <div class="charts hist-charts">
+          <div class="panel chart-panel">
+            <div class="panel-head">
+              <h2>每日用量趋势</h2>
+              <span id="hist-trend-legend" class="muted"></span>
+            </div>
+            <div id="chart-hist-trend" class="echart"></div>
+            <div id="chart-hist-trend-empty" class="empty is-hidden"></div>
+          </div>
+          <div class="panel chart-panel">
+            <div class="panel-head">
+              <h2>用量排行</h2>
+              <div class="seg" id="hist-top-view">
+                <button type="button" class="seg-btn active" data-top="groups">群</button>
+                <button type="button" class="seg-btn" data-top="users">用户</button>
+              </div>
+            </div>
+            <div id="chart-hist-top" class="echart"></div>
+            <div id="chart-hist-top-empty" class="empty is-hidden"></div>
+          </div>
+          <div class="panel chart-panel">
+            <div class="panel-head">
+              <h2>用量分布</h2>
+              <div class="seg" id="hist-share-view">
+                <button type="button" class="seg-btn active" data-share="models">模型</button>
+                <button type="button" class="seg-btn" data-share="platforms">平台</button>
+              </div>
+            </div>
+            <div id="chart-hist-share" class="echart"></div>
+            <div id="chart-hist-share-empty" class="empty is-hidden"></div>
+          </div>
+          <div class="panel chart-panel">
+            <div class="panel-head">
+              <h2>时段热力</h2>
+              <span class="muted">周几 × 小时的调用分布</span>
+            </div>
+            <div id="chart-hist-heat" class="echart"></div>
+            <div id="chart-hist-heat-empty" class="empty is-hidden"></div>
+          </div>
         </div>
       </section>
 

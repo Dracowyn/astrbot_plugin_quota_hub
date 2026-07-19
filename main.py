@@ -17,7 +17,7 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.event.filter import PermissionType
-from astrbot.core.message.message_event_result import MessageChain
+from astrbot.core.message.message_event_result import MessageChain, MessageEventResult
 
 try:
     from astrbot.api.star import Context, Star, StarTools
@@ -44,7 +44,7 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
     )
     from .core.quota import decide_scopes, format_block_message, resolve_quota
     from .core.storage import Storage
-    from .core.windows import window_cutoff
+    from .core.windows import SECONDS_PER_DAY, window_cutoff
     from .core.writer import UsageWriter
 except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜底
     from api.routes import QuotaApiMixin
@@ -64,12 +64,11 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
     )
     from core.quota import decide_scopes, format_block_message, resolve_quota
     from core.storage import Storage
-    from core.windows import window_cutoff
+    from core.windows import SECONDS_PER_DAY, window_cutoff
     from core.writer import UsageWriter
 
 PLUGIN_NAME = "astrbot_plugin_quota_hub"
 MAINTENANCE_INTERVAL = 300.0  # 后台扫描/清理周期（秒）
-SECONDS_PER_DAY = 86400
 GROUP_NAME_REFRESH_INTERVAL = 600.0  # 经协议刷新群名的最小间隔（秒）
 MEMBER_NAME_TTL = 300.0  # 群成员昵称缓存有效期（秒）
 PROTOCOL_TIMEOUT = 10.0  # 协议调用超时（秒）
@@ -104,7 +103,7 @@ HELP_TEXT = (
     "/quota remark <群号> [备注] —— 设置/清除群备注\n"
     "/quota monitor add|del group|user <ID> —— 维护监控名单\n"
     "/quota exempt add|del group|user <ID> —— 维护白名单\n"
-    "/quota stats —— 用量概览"
+    "/quota stats [天数] —— 用量概览；带天数（1-365）时查看历史统计"
 )
 
 
@@ -215,9 +214,19 @@ class QuotaHub(QuotaApiMixin, Star):
                 }
                 await self._refresh_group_names()
                 await self._persist_names()
+                # 先把已关账的小时固化进历史汇总，再清理明细；purge 以水位线为
+                # 护栏，保证未固化的明细不会先于固化被清掉。
+                horizon = await self.storage.rollup_hourly(now)
                 retention = int(self.config.get("retention_days", 30) or 0)
                 if retention > 0:
-                    await self.storage.purge_old(now - retention * SECONDS_PER_DAY)
+                    await self.storage.purge_old(
+                        min(now - retention * SECONDS_PER_DAY, horizon)
+                    )
+                history_retention = self._config_int("history_retention_days", 0)
+                if history_retention > 0:
+                    await self.storage.purge_hourly(
+                        now - history_retention * SECONDS_PER_DAY
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -907,7 +916,10 @@ class QuotaHub(QuotaApiMixin, Star):
 
     @filter.permission_type(PermissionType.ADMIN)
     @quota_root.command("stats")
-    async def quota_stats(self, event: AstrMessageEvent):
+    async def quota_stats(self, event: AstrMessageEvent, days: str | None = None):
+        if days is not None:
+            yield await self._history_stats_result(event, days)
+            return
         window_hours = self._window_hours()
         cutoff = self._now() - window_hours * 3600
         overview = await self.storage.overview(cutoff)
@@ -922,3 +934,39 @@ class QuotaHub(QuotaApiMixin, Star):
             for gid, calls, tokens in top_groups:
                 lines.append(f"   - {gid}: {calls} 次 / {tokens} token")
         yield event.plain_result("\n".join(lines))
+
+    async def _history_stats_result(
+        self, event: AstrMessageEvent, days: str
+    ) -> MessageEventResult:
+        """``/quota stats <天数>`` 的历史统计文本（数据来自小时级汇总+未固化明细）。"""
+        try:
+            n = int(days)
+        except (TypeError, ValueError):
+            n = 0
+        if not 1 <= n <= 365:
+            return event.plain_result("用法：/quota stats [天数]，天数为 1-365 的整数")
+        now = self._now()
+        stats = await self.storage.history_stats(now - n * SECONDS_PER_DAY, now)
+        totals = stats["totals"]
+        active_days = max(1, totals["active_days"])
+        lines = [
+            f"📊 近 {n} 天历史统计：",
+            f"· 总调用 {totals['calls']}，总 Token {totals['tokens']}",
+            f"· 日均调用 {totals['calls'] // active_days}，"
+            f"日均 Token {totals['tokens'] // active_days}"
+            f"（按 {totals['active_days']} 个活跃日计）",
+            f"· 活跃群 {totals['active_groups']}，活跃用户 {totals['active_users']}",
+        ]
+        top_groups = stats["top_groups"][:5]
+        if top_groups:
+            lines.append("· Top 群（Token）：")
+            for gid, calls, tokens in top_groups:
+                label = self._group_remarks.get(gid) or self._group_names.get(gid)
+                shown = f"{label}({gid})" if label else gid
+                lines.append(f"   - {shown}: {calls} 次 / {tokens} token")
+        top_models = [m for m in stats["models"] if m[0]][:3]
+        if top_models:
+            lines.append("· Top 模型（Token）：")
+            for model, calls, tokens in top_models:
+                lines.append(f"   - {model}: {calls} 次 / {tokens} token")
+        return event.plain_result("\n".join(lines))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 SECONDS_PER_HOUR = 3600.0
+SECONDS_PER_DAY = 86400
 
 
 def window_cutoff(now: float, window_hours: float) -> float:

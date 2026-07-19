@@ -28,6 +28,7 @@ Pages」+ SQLite（Python 内置）。
 - **两种生效范围**：`allowlist`（默认，仅监控列表内生效）或 `all`（全员生效，白名单豁免）。
 - **超限回退备用模型**：「超限时的措施」选 `fallback` 后，达到常规上限不再拦截，而是在「常规上限 + 回退额度」的硬上限内改用备用模型继续回复，超过硬上限才拦截；备用模型与回退额度（调用 / Token 分别设置）可逐实体覆盖，切换时可在会话内提示一次。
 - **数据中台**：默认展示按群 / 按人用量、趋势图，可在页面上直接编辑配额、重置用量；顶部 TAB 可切到配置页。
+- **历史统计**：明细定期清理之外，另有小时级汇总**长期保留**（`history_retention_days`，默认永久、开销极小）。「历史统计」页提供 7/30/90/365 天的按日趋势、群 / 用户排行、模型 / 平台分布与 7×24 时段热力；`/quota stats [天数]` 可在会话内查看文字版。
 - **高并发友好**：限流判定走 **内存滚动窗口聚合器**（零数据库访问），用量 **异步批量** 落盘到 SQLite，瓶颈始终是 LLM 而非数据库。
 
 ## 管理员指令
@@ -42,7 +43,7 @@ Pages」+ SQLite（Python 内置）。
 /quota reset  user|group|member <...>       清空当前窗口用量
 /quota monitor add|del group|user <ID>      维护监控名单（allowlist 模式）
 /quota exempt  add|del group|user <ID>      维护白名单（all 模式）
-/quota stats                                用量概览
+/quota stats [天数]                         用量概览；带天数（1-365）时查看历史统计
 ```
 次数 / Token 填 `-1` 表示不限；小时省略则用全局默认窗口。
 
@@ -51,6 +52,7 @@ Pages」+ SQLite（Python 内置）。
 WebUI → 插件列表 → 进入「配额中枢」插件详情 → 打开「配额中枢」Page：
 
 - **数据中台**（默认）：概览卡片、用量趋势图、按群 / 按人用量表；每行可「编辑配额 / 重置 / 查看成员」。
+- **历史统计**：7/30/90/365 天时间范围切换；每日用量趋势（Token / 调用指标切换）、群 / 用户排行、模型 / 平台分布、周几 × 小时的时段热力。数据来自小时级汇总 + 未固化明细的合并口径，统计到当前时刻。
 - **配置**：从 schema 渲染表单，编辑后保存即生效（含监控 / 白名单、默认配额、窗口、拦截文案等）。
 
 ## 架构
@@ -60,6 +62,7 @@ main.py            插件入口：on_llm_request 拦截 / on_llm_response 回填
 core/aggregator.py 内存滚动窗口聚合器（热路径，零 DB）
 core/writer.py     异步批量落盘队列
 core/storage.py    SQLite(WAL + busy_timeout，单写连接 + 锁 + to_thread)
+core/storage_history.py 小时级汇总固化（usage_hourly）与历史统计查询
 core/quota.py      配额解析（覆盖优先）/ 拦截判定 / 文案
 core/windows.py    滚动窗口时间计算
 core/models.py     不可变模型与作用域工具

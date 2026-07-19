@@ -142,6 +142,12 @@ main { padding: 22px 20px 40px; max-width: 1120px; margin: 0 auto; }
 .is-hidden { display: none !important; }
 @media (max-width: 820px) { .charts { grid-template-columns: 1fr; } }
 
+/* 历史统计页：控制条 + 2×2 图表网格 */
+.hist-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.hist-head .muted { margin-left: auto; }
+.hist-charts { grid-template-columns: 1fr 1fr; }
+@media (max-width: 820px) { .hist-charts { grid-template-columns: 1fr; } }
+
 .seg { display: inline-flex; background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px; padding: 3px; }
 .seg-btn {
   border: none; background: transparent; color: var(--muted);
