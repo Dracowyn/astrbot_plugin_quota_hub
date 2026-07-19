@@ -20,6 +20,7 @@ try:  # 部署时作为 data.plugins.<name>.api.routes 加载
         SCOPE_MEMBER,
         SCOPE_MEMBER_DEFAULT,
         SCOPE_PRIVATE,
+        SCOPE_USER_DEFAULT,
         VALID_SCOPES,
         Override,
         Quota,
@@ -34,6 +35,7 @@ except ImportError:  # 插件根目录在 sys.path 时的兜底
         SCOPE_MEMBER,
         SCOPE_MEMBER_DEFAULT,
         SCOPE_PRIVATE,
+        SCOPE_USER_DEFAULT,
         VALID_SCOPES,
         Override,
         Quota,
@@ -284,13 +286,18 @@ class QuotaApiMixin:
             window_hours = self._window_hours()
             cutoff = self._now() - window_hours * 3600
             totals = {u: (c, t) for u, c, t in await self.storage.user_totals(cutoff)}
+            # 并入仅有覆盖（含用户级成员默认覆盖）、暂无用量的用户
             for key in self._overrides:
-                if key.scope == SCOPE_PRIVATE and key.user_id not in totals:
+                if (
+                    key.scope in (SCOPE_PRIVATE, SCOPE_USER_DEFAULT)
+                    and key.user_id not in totals
+                ):
                     totals[key.user_id] = (0, 0)
             rows = []
             for uid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_PRIVATE, "", uid)
                 ov = self._overrides.get(key)
+                ud = self._overrides.get(ScopeKey(SCOPE_USER_DEFAULT, "", uid))
                 rows.append(
                     {
                         "user_id": uid,
@@ -300,6 +307,11 @@ class QuotaApiMixin:
                         "private_quota": _serialize_quota(self._resolve_quota(key)),
                         "override": _serialize_override(ov) if ov else None,
                         "has_override": ov is not None,
+                        # 用户级成员默认（该用户在所有群的成员配额默认值）
+                        "user_default_override": (
+                            _serialize_override(ud) if ud else None
+                        ),
+                        "has_user_default": ud is not None,
                     }
                 )
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
@@ -307,6 +319,11 @@ class QuotaApiMixin:
                 {
                     "window_hours": window_hours,
                     "defaults": _serialize_quota(self._defaults_for(SCOPE_PRIVATE)),
+                    # 「群内默认」编辑弹窗的占位提示（全局成员默认；具体群还可能
+                    # 有 member_default 层，占位仅供参考）
+                    "member_defaults": _serialize_quota(
+                        self._defaults_for(SCOPE_MEMBER)
+                    ),
                     "users": rows,
                 }
             )
@@ -403,14 +420,14 @@ class QuotaApiMixin:
             return _err(f"scope 必须是 {OVERRIDE_SCOPES} 之一")
         group_id = normalize_id(data.get("group_id"))
         user_id = normalize_id(data.get("user_id"))
-        if scope == SCOPE_PRIVATE and not user_id:
-            return _err("private 覆盖需要 user_id")
+        if scope in (SCOPE_PRIVATE, SCOPE_USER_DEFAULT) and not user_id:
+            return _err(f"{scope} 覆盖需要 user_id")
         if scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT) and not group_id:
             return _err(f"{scope} 覆盖需要 group_id")
         if scope == SCOPE_MEMBER and not (group_id and user_id):
             return _err("member 覆盖需要 group_id 与 user_id")
         # 清掉与作用域无关的键分量，避免杂散 id 生成永远匹配不上的覆盖键
-        if scope == SCOPE_PRIVATE:
+        if scope in (SCOPE_PRIVATE, SCOPE_USER_DEFAULT):
             group_id = ""
         if scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT):
             user_id = ""
@@ -455,6 +472,8 @@ class QuotaApiMixin:
         user_id = normalize_id(data.get("user_id"))
         if scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT):
             user_id = ""
+        if scope in (SCOPE_PRIVATE, SCOPE_USER_DEFAULT):
+            group_id = ""
         deleted = await self._clear_override(scope, group_id, user_id)
         return _ok({"deleted": deleted})
 

@@ -13,7 +13,7 @@ const state = {
   schema: {},
   config: {},
   // 各作用域的默认配额（用作配额编辑弹窗的占位提示），随对应列表接口返回刷新
-  defaults: { group: {}, private: {}, member: {}, member_default: {} },
+  defaults: { group: {}, private: {}, member: {}, member_default: {}, user_default: {} },
   memberDefault: null, // 当前打开的群的「成员默认配额」覆盖（null=未设置）
   providers: [], // 可用聊天模型供应商 [{id,label}]，供回退模型下拉
   // 历史统计页：时间范围 / 指标 / 排行与分布的视图切换 / 最近一次接口数据
@@ -776,6 +776,7 @@ async function loadTable() {
       const data = await call("GET", "users");
       state.users = data.users || [];
       state.defaults.private = data.defaults || {};
+      state.defaults.user_default = data.member_defaults || {};
     }
     renderTable();
     // 占比图用全量数据（不受筛选影响），故在此渲染而非 renderTable 内
@@ -837,11 +838,13 @@ function renderUsers() {
     </tr></thead><tbody>${rows
       .map(
         (r) => `<tr>
-        <td>${entityCell(r.name, r.user_id, "", "user", r.has_override)}</td>
+        <td>${entityCell(r.name, r.user_id, "", "user", r.has_override,
+          r.has_user_default ? "群内默认" : "")}</td>
         <td>${meter(r.calls, r.private_quota.call_limit)}</td>
         <td>${meter(r.tokens, r.private_quota.token_limit)}</td>
         <td>${[
           `<button type="button" class="mini-btn" data-act="edit" data-scope="private" data-u="${esc(r.user_id)}">配额</button>`,
+          `<button type="button" class="mini-btn" data-act="edit" data-scope="user_default" data-u="${esc(r.user_id)}" title="该用户在所有群的成员默认配额">群内默认</button>`,
           `<button type="button" class="mini-btn danger" data-act="reset" data-scope="private" data-u="${esc(r.user_id)}">重置</button>`,
         ].join("")}</td>
       </tr>`,
@@ -1010,9 +1013,12 @@ function findRow(scope, g, u) {
   return null;
 }
 
-// 各作用域覆盖的取值来源：member_default 不在行数据里，单独存于 state
+// 各作用域覆盖的取值来源：两层默认覆盖不走行数据的 override 字段
 function findOverride(scope, g, u) {
   if (scope === "member_default") return state.memberDefault;
+  if (scope === "user_default") {
+    return state.users.find((r) => r.user_id === u)?.user_default_override || null;
+  }
   return findRow(scope, g, u)?.override || null;
 }
 
@@ -1053,6 +1059,7 @@ function openQuotaModal(scope, g, u) {
     scope === "group" ? `群 ${g}`
       : scope === "private" ? `用户 ${u}`
       : scope === "member_default" ? `群 ${g} · 全体成员默认`
+      : scope === "user_default" ? `用户 ${u} · 所有群成员默认`
       : `群 ${g} · 成员 ${u}`;
   $("#modal-title").textContent = "编辑配额";
   $("#modal-sub").textContent = label;

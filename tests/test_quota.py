@@ -259,3 +259,17 @@ def test_member_default_chain_composes_between_defaults_and_member_override():
     assert member.call_limit == 10  # 承接群成员默认
     assert member.token_limit == 50  # 具体成员覆盖优先
     assert member.window_hours == 8.0
+
+
+def test_user_default_layers_above_group_member_default():
+    """用户级成员默认压过群级成员默认，未覆盖字段逐层承接。"""
+    md = Override("member_default", "g1", "", call_limit=10, token_limit=200)
+    ud = Override("user_default", "", "u1", call_limit=99)
+    step1 = quota.resolve_quota(DEFAULTS, md)
+    step2 = quota.resolve_quota(step1, ud)
+    assert step2.call_limit == 99  # 用户级默认更贴近个体，优先
+    assert step2.token_limit == 200  # 未覆盖字段承接群级成员默认
+    member = quota.resolve_quota(
+        step2, Override("member", "g1", "u1", call_limit=1)
+    )
+    assert member.call_limit == 1  # 具体成员覆盖仍然最高
