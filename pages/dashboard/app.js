@@ -13,7 +13,8 @@ const state = {
   schema: {},
   config: {},
   // 各作用域的默认配额（用作配额编辑弹窗的占位提示），随对应列表接口返回刷新
-  defaults: { group: {}, private: {}, member: {} },
+  defaults: { group: {}, private: {}, member: {}, member_default: {} },
+  memberDefault: null, // 当前打开的群的「成员默认配额」覆盖（null=未设置）
   providers: [], // 可用聊天模型供应商 [{id,label}]，供回退模型下拉
   // 历史统计页：时间范围 / 指标 / 排行与分布的视图切换 / 最近一次接口数据
   history: { days: 30, metric: "tokens", top: "groups", share: "models", data: null },
@@ -90,16 +91,17 @@ function avatarChip(name, id, kind) {
   return `<span class="avatar"${bg}>${initial}</span>`;
 }
 
-function entityCell(name, id, remark, kind, hasOverride) {
+function entityCell(name, id, remark, kind, hasOverride, extraBadge) {
   const title = name
     ? `<span>${esc(name)}</span>`
     : `<span class="unnamed">(未命名)</span>`;
   const tag = remark ? `<span class="remark-tag">${esc(remark)}</span>` : "";
   const ov = hasOverride ? `<span class="badge">覆盖</span>` : "";
+  const extra = extraBadge ? `<span class="badge">${esc(extraBadge)}</span>` : "";
   return `<div class="entity">
     ${avatarChip(name, id, kind)}
     <div class="entity-info">
-      <div class="entity-name">${title}${tag}${ov}</div>
+      <div class="entity-name">${title}${tag}${ov}${extra}</div>
       <div class="entity-id">${esc(id)}</div>
     </div>
   </div>`;
@@ -808,7 +810,8 @@ function renderGroups() {
     </tr></thead><tbody>${rows
       .map(
         (r) => `<tr>
-        <td>${entityCell(r.name, r.group_id, r.remark, "group", r.has_override)}</td>
+        <td>${entityCell(r.name, r.group_id, r.remark, "group", r.has_override,
+          r.has_member_default ? "成员默认" : "")}</td>
         <td>${meter(r.calls, r.quota.call_limit)}</td>
         <td>${meter(r.tokens, r.quota.token_limit)}</td>
         <td>${[
@@ -884,6 +887,9 @@ async function reloadMembers() {
     const data = await call("GET", "members", { group_id: state.membersGroupId });
     state.members = data.members || [];
     state.defaults.member = data.defaults || {};
+    state.memberDefault = data.member_default_override || null;
+    state.defaults.member_default = data.global_member_defaults || {};
+    $("#members-default-btn").classList.toggle("has-md", !!state.memberDefault);
     const label = data.group_name
       ? `${data.group_name}（${data.group_id}）`
       : data.group_id;
@@ -948,6 +954,10 @@ $("#members-body").addEventListener("click", async (ev) => {
   }
 });
 
+$("#members-default-btn").addEventListener("click", () => {
+  if (state.membersGroupId) openQuotaModal("member_default", state.membersGroupId, "");
+});
+
 function closeMembers() {
   state.membersGroupId = null;
   $("#members-modal").classList.add("hidden");
@@ -1000,6 +1010,12 @@ function findRow(scope, g, u) {
   return null;
 }
 
+// 各作用域覆盖的取值来源：member_default 不在行数据里，单独存于 state
+function findOverride(scope, g, u) {
+  if (scope === "member_default") return state.memberDefault;
+  return findRow(scope, g, u)?.override || null;
+}
+
 // 输入框占位：把某作用域的默认值提示给用户，留空即沿用该默认。
 function defaultHint(value) {
   if (value === undefined || value === null) return "留空用默认";
@@ -1027,14 +1043,17 @@ function buildProviderOptions(currentId, defaultId) {
 function openQuotaModal(scope, g, u) {
   // 预填「单实体覆盖」原始值（无覆盖则留空），默认值改以占位符提示——
   // 这样「留空=用默认」语义成立，也能为成员设置区别于默认的专属上限。
-  const ov = findRow(scope, g, u)?.override || null;
+  const ov = findOverride(scope, g, u);
   const def = state.defaults[scope] || {};
   const m = $("#modal");
   m.dataset.scope = scope;
   m.dataset.g = g;
   m.dataset.u = u;
   const label =
-    scope === "group" ? `群 ${g}` : scope === "private" ? `用户 ${u}` : `群 ${g} · 成员 ${u}`;
+    scope === "group" ? `群 ${g}`
+      : scope === "private" ? `用户 ${u}`
+      : scope === "member_default" ? `群 ${g} · 全体成员默认`
+      : `群 ${g} · 成员 ${u}`;
   $("#modal-title").textContent = "编辑配额";
   $("#modal-sub").textContent = label;
   const calls = $("#m-calls");

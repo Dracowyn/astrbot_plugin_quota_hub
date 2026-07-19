@@ -249,6 +249,9 @@ button { font-family: inherit; }
 .modal-card.wide { width: 680px; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .modal-head h3 { margin: 0; }
+.modal-head-actions { display: flex; gap: 8px; }
+/* 本群已设置「成员默认配额」覆盖时高亮入口按钮 */
+#members-default-btn.has-md { border-color: var(--accent); color: var(--accent); }
 
 .entity { display: flex; align-items: center; gap: 10px; }
 .entity-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

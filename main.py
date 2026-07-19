@@ -34,6 +34,7 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
         OUTCOME_FALLBACK,
         SCOPE_GROUP,
         SCOPE_MEMBER,
+        SCOPE_MEMBER_DEFAULT,
         SCOPE_PRIVATE,
         Decision,
         Override,
@@ -59,6 +60,7 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
         OUTCOME_FALLBACK,
         SCOPE_GROUP,
         SCOPE_MEMBER,
+        SCOPE_MEMBER_DEFAULT,
         SCOPE_PRIVATE,
         Decision,
         Override,
@@ -107,8 +109,9 @@ HELP_TEXT = (
     "/quota set user <用户ID> <次数> <Token> [小时]\n"
     "/quota set group <群号> <次数> <Token> [小时]\n"
     "/quota set member <群号> <用户ID> <次数> <Token> [小时]\n"
+    "/quota set members <群号> <次数> <Token> [小时] —— 某群全体成员的默认配额\n"
     "  次数/Token 填 -1 表示不限，小时省略则用默认窗口\n"
-    "/quota clear user|group|member <...> —— 删除覆盖\n"
+    "/quota clear user|group|member|members <...> —— 删除覆盖\n"
     "/quota reset user|group|member <...> —— 清空当前窗口用量\n"
     "  （reset member 会连带扣减全群共享用量；已固化的历史统计不受影响）\n"
     "/quota remark <群号> [备注] —— 设置/清除群备注\n"
@@ -356,8 +359,19 @@ class QuotaHub(QuotaApiMixin, Star):
             spec["option_labels"] = ["（不设置）"] + [o["label"] for o in options]
         return schema
 
+    def _member_defaults_for_group(self, group_id: str) -> Quota:
+        """某群的成员默认配额：全局成员默认之上叠加该群的 member_default 覆盖。"""
+        md = self._overrides.get(ScopeKey(SCOPE_MEMBER_DEFAULT, group_id, ""))
+        return resolve_quota(self._defaults_for(SCOPE_MEMBER), md)
+
     def _resolve_quota(self, key: ScopeKey) -> Quota:
-        quota = resolve_quota(self._defaults_for(key.scope), self._overrides.get(key))
+        # member 走三层链：全局成员默认 → 群成员默认覆盖 → 具体成员覆盖
+        defaults = (
+            self._member_defaults_for_group(key.group_id)
+            if key.scope == SCOPE_MEMBER
+            else self._defaults_for(key.scope)
+        )
+        quota = resolve_quota(defaults, self._overrides.get(key))
         if quota.window_hours <= 0:  # 防御：窗口 <=0 会驱逐全部用量、变相停用限流
             quota = Quota(
                 quota.call_limit, quota.token_limit, self._window_hours(), quota.enabled,
@@ -836,6 +850,12 @@ class QuotaHub(QuotaApiMixin, Star):
                 ov = Override(SCOPE_GROUP, normalize_id(a), "",
                               self._parse_limit(b), self._parse_limit(c),
                               float(d) if d else None, True)
+            elif scope == "members":  # 某群「群内每个成员」的默认配额
+                if a is None or b is None or c is None:
+                    raise ValueError
+                ov = Override(SCOPE_MEMBER_DEFAULT, normalize_id(a), "",
+                              self._parse_limit(b), self._parse_limit(c),
+                              float(d) if d else None, True)
             elif scope == "member":
                 if a is None or b is None or c is None or d is None:
                     raise ValueError
@@ -846,7 +866,8 @@ class QuotaHub(QuotaApiMixin, Star):
                 raise ValueError
         except ValueError:
             yield event.plain_result(
-                "用法：/quota set user|group|member <...> <次数> <Token> [小时]\n详见 /quota help"
+                "用法：/quota set user|group|member|members <...> <次数> <Token> [小时]\n"
+                "详见 /quota help"
             )
             return
         if ov.window_hours is not None and ov.window_hours <= 0:
@@ -870,9 +891,9 @@ class QuotaHub(QuotaApiMixin, Star):
         a: str | None = None,
         b: str | None = None,
     ):
-        target = self._scope_target(scope, a, b)
+        target = self._scope_target(scope, a, b, allow_member_default=True)
         if target is None:
-            yield event.plain_result("用法：/quota clear user|group|member <...>")
+            yield event.plain_result("用法：/quota clear user|group|member|members <...>")
             return
         deleted = await self._clear_override(*target)
         yield event.plain_result("✅ 已删除覆盖" if deleted else "⚠️ 未找到对应覆盖")
@@ -895,8 +916,17 @@ class QuotaHub(QuotaApiMixin, Star):
 
     @staticmethod
     def _scope_target(
-        scope: str | None, a: str | None, b: str | None
+        scope: str | None,
+        a: str | None,
+        b: str | None,
+        *,
+        allow_member_default: bool = False,
     ) -> tuple[str, str, str] | None:
+        """把指令作用域词解析为覆盖键。
+
+        ``members``（群内成员默认）只是覆盖层、没有自己的用量事件，故仅
+        clear（``allow_member_default=True``）接受，reset 不接受。
+        """
         scope = (scope or "").lower()
         if scope == "user" and a:
             return (SCOPE_PRIVATE, "", normalize_id(a))
@@ -904,6 +934,8 @@ class QuotaHub(QuotaApiMixin, Star):
             return (SCOPE_GROUP, normalize_id(a), "")
         if scope == "member" and a and b:
             return (SCOPE_MEMBER, normalize_id(a), normalize_id(b))
+        if allow_member_default and scope == "members" and a:
+            return (SCOPE_MEMBER_DEFAULT, normalize_id(a), "")
         return None
 
     @filter.permission_type(PermissionType.ADMIN)

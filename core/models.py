@@ -13,8 +13,14 @@ from dataclasses import dataclass
 SCOPE_PRIVATE = "private"
 SCOPE_GROUP = "group"
 SCOPE_MEMBER = "member"
+# 仅用于覆盖表：某群「群内每个成员」的默认配额（介于全局成员默认与具体成员覆盖
+# 之间的一层，键为 group_id）。不会出现在用量事件与限流判定结果里。
+SCOPE_MEMBER_DEFAULT = "member_default"
 
+# 用量事件 / 限流判定中出现的作用域
 VALID_SCOPES = (SCOPE_PRIVATE, SCOPE_GROUP, SCOPE_MEMBER)
+# 可设置覆盖的作用域（多一层群内成员默认）
+OVERRIDE_SCOPES = (*VALID_SCOPES, SCOPE_MEMBER_DEFAULT)
 
 UNLIMITED = -1
 
@@ -22,6 +28,7 @@ SCOPE_LABELS = {
     SCOPE_PRIVATE: "个人",
     SCOPE_GROUP: "本群",
     SCOPE_MEMBER: "你在本群",
+    SCOPE_MEMBER_DEFAULT: "本群成员默认",
 }
 
 METRIC_LABELS = {

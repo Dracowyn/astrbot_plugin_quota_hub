@@ -15,8 +15,10 @@ from astrbot.api import logger
 
 try:  # 部署时作为 data.plugins.<name>.api.routes 加载
     from ..core.models import (
+        OVERRIDE_SCOPES,
         SCOPE_GROUP,
         SCOPE_MEMBER,
+        SCOPE_MEMBER_DEFAULT,
         SCOPE_PRIVATE,
         VALID_SCOPES,
         Override,
@@ -27,8 +29,10 @@ try:  # 部署时作为 data.plugins.<name>.api.routes 加载
     from ..core.windows import SECONDS_PER_DAY, reset_in_seconds
 except ImportError:  # 插件根目录在 sys.path 时的兜底
     from core.models import (
+        OVERRIDE_SCOPES,
         SCOPE_GROUP,
         SCOPE_MEMBER,
+        SCOPE_MEMBER_DEFAULT,
         SCOPE_PRIVATE,
         VALID_SCOPES,
         Override,
@@ -238,9 +242,12 @@ class QuotaApiMixin:
             window_hours = self._window_hours()
             cutoff = self._now() - window_hours * 3600
             totals = {g: (c, t) for g, c, t in await self.storage.group_totals(cutoff)}
-            # 并入仅有覆盖、暂无用量的群
+            # 并入仅有覆盖（含群成员默认覆盖）、暂无用量的群
             for key in self._overrides:
-                if key.scope == SCOPE_GROUP and key.group_id not in totals:
+                if (
+                    key.scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT)
+                    and key.group_id not in totals
+                ):
                     totals[key.group_id] = (0, 0)
             rows = []
             for gid, (calls, tokens) in totals.items():
@@ -256,6 +263,9 @@ class QuotaApiMixin:
                         "quota": _serialize_quota(self._resolve_quota(key)),
                         "override": _serialize_override(ov) if ov else None,
                         "has_override": ov is not None,
+                        "has_member_default": (
+                            ScopeKey(SCOPE_MEMBER_DEFAULT, gid, "") in self._overrides
+                        ),
                     }
                 )
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
@@ -349,6 +359,7 @@ class QuotaApiMixin:
                 )
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
             group_key = ScopeKey(SCOPE_GROUP, group_id, "")
+            md_ov = self._overrides.get(ScopeKey(SCOPE_MEMBER_DEFAULT, group_id, ""))
             return _ok(
                 {
                     "window_hours": window_hours,
@@ -356,7 +367,17 @@ class QuotaApiMixin:
                     "group_name": self._group_names.get(group_id, ""),
                     "group_remark": self._group_remarks.get(group_id, ""),
                     "group_quota": _serialize_quota(self._resolve_quota(group_key)),
-                    "defaults": _serialize_quota(self._defaults_for(SCOPE_MEMBER)),
+                    # 成员编辑弹窗的占位默认：全局成员默认 + 本群成员默认覆盖
+                    "defaults": _serialize_quota(
+                        self._member_defaults_for_group(group_id)
+                    ),
+                    # 「成员默认配额」编辑弹窗用：现有覆盖 + 其占位（全局成员默认）
+                    "member_default_override": (
+                        _serialize_override(md_ov) if md_ov else None
+                    ),
+                    "global_member_defaults": _serialize_quota(
+                        self._defaults_for(SCOPE_MEMBER)
+                    ),
                     "members": rows,
                 }
             )
@@ -378,16 +399,21 @@ class QuotaApiMixin:
         if not isinstance(data, dict):
             return _err("请求体必须是 JSON 对象")
         scope = str(data.get("scope") or "").strip()
-        if scope not in VALID_SCOPES:
-            return _err(f"scope 必须是 {VALID_SCOPES} 之一")
+        if scope not in OVERRIDE_SCOPES:
+            return _err(f"scope 必须是 {OVERRIDE_SCOPES} 之一")
         group_id = normalize_id(data.get("group_id"))
         user_id = normalize_id(data.get("user_id"))
         if scope == SCOPE_PRIVATE and not user_id:
             return _err("private 覆盖需要 user_id")
-        if scope == SCOPE_GROUP and not group_id:
-            return _err("group 覆盖需要 group_id")
+        if scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT) and not group_id:
+            return _err(f"{scope} 覆盖需要 group_id")
         if scope == SCOPE_MEMBER and not (group_id and user_id):
             return _err("member 覆盖需要 group_id 与 user_id")
+        # 清掉与作用域无关的键分量，避免杂散 id 生成永远匹配不上的覆盖键
+        if scope == SCOPE_PRIVATE:
+            group_id = ""
+        if scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT):
+            user_id = ""
         window_hours = _opt_float(data.get("window_hours"))
         if window_hours is not None and window_hours <= 0:
             return _err("window_hours 必须大于 0")
@@ -423,10 +449,12 @@ class QuotaApiMixin:
         if not isinstance(data, dict):
             return _err("请求体必须是 JSON 对象")
         scope = str(data.get("scope") or "").strip()
-        if scope not in VALID_SCOPES:
+        if scope not in OVERRIDE_SCOPES:
             return _err("无效 scope")
         group_id = normalize_id(data.get("group_id"))
         user_id = normalize_id(data.get("user_id"))
+        if scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT):
+            user_id = ""
         deleted = await self._clear_override(scope, group_id, user_id)
         return _ok({"deleted": deleted})
 

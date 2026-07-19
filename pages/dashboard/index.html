@@ -172,7 +172,11 @@
       <div class="modal-card wide">
         <div class="modal-head">
           <h3 id="members-title">群成员</h3>
-          <button type="button" id="members-close" class="ghost-btn">关闭</button>
+          <div class="modal-head-actions">
+            <button type="button" id="members-default-btn" class="ghost-btn"
+              title="设置本群「群内每个成员」的默认配额（介于全局默认与单个成员专属配额之间）">成员默认配额</button>
+            <button type="button" id="members-close" class="ghost-btn">关闭</button>
+          </div>
         </div>
         <p id="members-sub" class="muted"></p>
         <div id="members-body" class="table-wrap"></div>

@@ -241,3 +241,21 @@ def test_merge_override_explicit_window_wins():
     existing = Override("private", "", "u1", window_hours=8.0)
     new = Override("private", "", "u1", call_limit=1, token_limit=2, window_hours=2.0)
     assert quota.merge_override(existing, new).window_hours == 2.0
+
+
+# --- member_default 链式解析 ---------------------------------------------
+
+
+def test_member_default_chain_composes_between_defaults_and_member_override():
+    """全局成员默认 → 群成员默认覆盖 → 具体成员覆盖，逐层逐字段生效。"""
+    md = Override("member_default", "g1", "", call_limit=10, window_hours=8.0)
+    per_group = quota.resolve_quota(DEFAULTS, md)
+    assert per_group.call_limit == 10
+    assert per_group.token_limit == 1000  # 未覆盖 → 回落全局默认
+    assert per_group.window_hours == 8.0
+    member = quota.resolve_quota(
+        per_group, Override("member", "g1", "u1", token_limit=50)
+    )
+    assert member.call_limit == 10  # 承接群成员默认
+    assert member.token_limit == 50  # 具体成员覆盖优先
+    assert member.window_hours == 8.0
