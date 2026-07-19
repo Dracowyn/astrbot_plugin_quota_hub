@@ -174,21 +174,29 @@ class QuotaApiMixin:
     async def api_history(self) -> dict:
         """长周期历史统计：小时级汇总（长期保留）+ 未固化明细合并口径。"""
         try:
-            # 上限 3650 有意宽于 UI 暴露的 7/30/90/365，供脚本直连取更长范围
+            # 上限 3650 有意宽于 UI 暴露的 24h/7/30/90/365，供脚本直连取更长范围
             raw_days = _opt_int(request.args.get("days"))
             days = 30 if raw_days is None else raw_days
             days = min(max(days, 1), 3650)
             now = self._now()
-            stats = await self.storage.history_stats(now - days * SECONDS_PER_DAY, now)
+            # 短范围（≤2 天）额外带按小时序列，供 24 小时视图画趋势
+            stats = await self.storage.history_stats(
+                now - days * SECONDS_PER_DAY, now, with_hourly=days <= 2
+            )
             return _ok(
                 {
                     "days": days,
-                    # 服务端本地时区的「今天」，供前端补零日历与后端日期串对齐
+                    # 服务端本地时区的「今天」与当前时刻：前端补零日历/小时轴的锚点
                     "end_day": time.strftime("%Y-%m-%d", time.localtime(now)),
+                    "end_ts": int(now),
                     "totals": stats["totals"],
                     "daily": [
                         {"day": d, "calls": c, "tokens": t}
                         for d, c, t in stats["daily"]
+                    ],
+                    "hourly": [
+                        {"ts": ts, "calls": c, "tokens": t}
+                        for ts, c, t in stats["hourly"]
                     ],
                     "top_groups": [
                         {

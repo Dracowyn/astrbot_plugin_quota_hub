@@ -425,18 +425,30 @@ function renderHistory() {
   renderHistHeat(data);
 }
 
+// 24 小时视图（days=1）标签用「24 小时」，其余用「N 天」
+const rangeLabel = (days) => (Number(days) === 1 ? "24 小时" : `${days} 天`);
+
 function renderHistCards(data) {
   const t = data.totals || {};
   const actDays = Number(t.active_days) || 0;
   const avg = (v) => (actDays ? Math.round(Number(v || 0) / actDays) : 0);
-  $("#hist-cards").innerHTML = [
-    card(`近 ${data.days} 天总调用`, fmt(t.calls), { unit: "次" }),
-    card(`近 ${data.days} 天总 Token`, fmt(t.tokens), { unit: "tk" }),
-    card("日均调用", fmt(avg(t.calls)), { unit: "次", foot: `按 ${actDays} 个活跃日计` }),
-    card("日均 Token", fmt(avg(t.tokens)), { unit: "tk", foot: `按 ${actDays} 个活跃日计` }),
+  const label = rangeLabel(data.days);
+  const cards = [
+    card(`近 ${label}总调用`, fmt(t.calls), { unit: "次" }),
+    card(`近 ${label}总 Token`, fmt(t.tokens), { unit: "tk" }),
+  ];
+  if (Number(data.days) > 1) {
+    // 24 小时视图跨 1-2 个自然日，「日均」无意义，仅多日范围展示
+    cards.push(
+      card("日均调用", fmt(avg(t.calls)), { unit: "次", foot: `按 ${actDays} 个活跃日计` }),
+      card("日均 Token", fmt(avg(t.tokens)), { unit: "tk", foot: `按 ${actDays} 个活跃日计` }),
+    );
+  }
+  cards.push(
     card("活跃群", fmt(t.active_groups), { unit: "个", foot: "时段内有用量的群" }),
     card("活跃用户", fmt(t.active_users), { unit: "人", foot: "时段内有用量的人" }),
-  ].join("");
+  );
+  $("#hist-cards").innerHTML = cards.join("");
   $("#hist-note").textContent = "小时级汇总 + 实时明细，日期按服务端本地时区";
 }
 
@@ -457,20 +469,48 @@ function fillDaily(daily, days, endDay) {
   return out;
 }
 
-// 每日趋势：单轴柱状，指标由顶部 Token/调用 切换，tooltip 恒给双指标
+// 24 小时视图：按整点补零成连续 24 桶。小时桶是绝对时间戳（与时区无关），
+// 标签按浏览器本地时区展示；锚点用服务端下发的 end_ts。
+function fillHourly(hourly, endTs) {
+  const rows = hourly || [];
+  const map = new Map(rows.map((h) => [Number(h.ts), h]));
+  const endHour = Math.floor((Number(endTs) || Date.now() / 1000) / 3600) * 3600;
+  const out = [];
+  for (let i = 23; i >= 0; i--) {
+    const ts = endHour - i * 3600;
+    const row = map.get(ts);
+    out.push({
+      label: tsLabel(ts, false),
+      tip: new Date(ts * 1000).toLocaleString(),
+      calls: row ? row.calls : 0,
+      tokens: row ? row.tokens : 0,
+    });
+  }
+  return out;
+}
+
+// 用量趋势：单轴柱状，指标由顶部 Token/调用 切换，tooltip 恒给双指标；
+// 24 小时范围（days=1）按整点渲染，多日范围按自然日渲染
 function renderHistTrend(data) {
   const legend = $("#hist-trend-legend");
+  const isHourView = Number(data.days) === 1;
+  $("#hist-trend-title").textContent = isHourView ? "24 小时用量趋势" : "每日用量趋势";
   if (!chartReady()) { setChartEmpty("#chart-hist-trend", "图表库未加载"); legend.textContent = ""; return; }
-  const daily = fillDaily(data.daily, data.days, data.end_day);
-  if (!daily.some((d) => d.calls > 0 || d.tokens > 0)) {
+  const points = isHourView
+    ? fillHourly(data.hourly, data.end_ts)
+    : fillDaily(data.daily, data.days, data.end_day).map((d) => ({
+        label: d.day.slice(5), tip: d.day, calls: d.calls, tokens: d.tokens,
+      }));
+  if (!points.some((d) => d.calls > 0 || d.tokens > 0)) {
     setChartEmpty("#chart-hist-trend", "该时段暂无用量数据");
     legend.textContent = "";
     return;
   }
   showChart("#chart-hist-trend");
   const metric = state.history.metric;
-  const values = daily.map((d) => Number(d[metric] || 0));
-  legend.textContent = `单日峰值 ${fmt(Math.max(...values))}${metric === "tokens" ? " token" : " 次"}`;
+  const values = points.map((d) => Number(d[metric] || 0));
+  const peakUnit = isHourView ? "单小时峰值" : "单日峰值";
+  legend.textContent = `${peakUnit} ${fmt(Math.max(...values))}${metric === "tokens" ? " token" : " 次"}`;
   getChart("#chart-hist-trend").setOption(
     {
       backgroundColor: "transparent",
@@ -480,12 +520,12 @@ function renderHistTrend(data) {
         trigger: "axis", confine: true, backgroundColor: CC.panel2,
         borderColor: CC.border, textStyle: { color: CC.text, fontSize: 12 },
         formatter: (ps) => {
-          const d = daily[ps[0].dataIndex];
-          return `${esc(d.day)}<br/>调用 ${fmt(d.calls)}<br/>Token ${fmt(d.tokens)}`;
+          const d = points[ps[0].dataIndex];
+          return `${esc(d.tip)}<br/>调用 ${fmt(d.calls)}<br/>Token ${fmt(d.tokens)}`;
         },
       },
       xAxis: {
-        type: "category", data: daily.map((d) => d.day.slice(5)), boundaryGap: true,
+        type: "category", data: points.map((d) => d.label), boundaryGap: true,
         axisLine: { lineStyle: { color: CC.border } }, axisTick: { show: false },
         axisLabel: { color: CC.muted, fontSize: 11, hideOverlap: true },
       },

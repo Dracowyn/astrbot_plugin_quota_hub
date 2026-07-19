@@ -90,12 +90,17 @@ class HistoryStorageMixin:
         return await self._run(op)  # type: ignore[attr-defined]
 
     async def history_stats(
-        self, start_ts: float, end_ts: float, top_limit: int = 10
+        self,
+        start_ts: float,
+        end_ts: float,
+        top_limit: int = 10,
+        with_hourly: bool = False,
     ) -> dict[str, Any]:
         """区间 ``[start_ts, end_ts)`` 的历史统计（起点向下对齐到整点）。
 
         日期与时段按服务器本地时区划分；``heatmap`` 的 weekday 取 SQLite ``%w``
-        口径（0=周日 … 6=周六）。
+        口径（0=周日 … 6=周六）。``with_hourly`` 额外返回按整点的 ``hourly``
+        序列（供 24 小时视图画趋势）——长范围会产生大量行，仅短范围开启。
         """
         start_h = int(start_ts) // HOUR * HOUR
         end = int(end_ts)
@@ -124,6 +129,15 @@ class HistoryStorageMixin:
                 "SELECT {col}, SUM(calls), SUM(tokens) FROM merged GROUP BY {col}"
                 " ORDER BY SUM(tokens) DESC, SUM(calls) DESC"
             )
+            hourly: list[tuple[int, int, int]] = []
+            if with_hourly:
+                hourly = [
+                    (int(r[0]), int(r[1]), int(r[2]))
+                    for r in q(
+                        "SELECT hour_ts, SUM(calls), SUM(tokens) FROM merged"
+                        " GROUP BY hour_ts ORDER BY hour_ts"
+                    )
+                ]
             return {
                 "totals": {
                     "calls": int(t[0]),
@@ -132,6 +146,7 @@ class HistoryStorageMixin:
                     "active_users": int(t[3] or 0),
                     "active_days": int(t[4] or 0),
                 },
+                "hourly": hourly,
                 "daily": [
                     (r[0], int(r[1]), int(r[2]))
                     for r in q(

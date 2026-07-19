@@ -195,6 +195,33 @@ def test_history_stats_dimensions(tmp_path):
     assert stats["daily"] == [(dt.strftime("%Y-%m-%d"), 3, 450)]
 
 
+def test_history_stats_hourly_series(tmp_path):
+    """with_hourly=True 返回按整点的合并序列（固化 + 未固化各占一桶），默认关闭。"""
+    now = BASE + 2 * HOUR + ROLLUP_LAG_SECONDS + 1  # 水位线 wm = BASE + 2H
+
+    async def scenario():
+        storage = await _fresh(tmp_path)
+        await storage.insert_events(
+            [
+                (1, BASE + 10, "p", "g1", "u1", 1, 10, "m"),            # 将被固化
+                (2, BASE + 20, "p", "g1", "u2", 1, 5, "m"),             # 同小时并桶
+                (3, BASE + 2 * HOUR + 30, "p", "g1", "u1", 1, 20, "m"),  # 未固化
+            ]
+        )
+        await storage.rollup_hourly(now)
+        with_hourly = await storage.history_stats(BASE, now, with_hourly=True)
+        without = await storage.history_stats(BASE, now)
+        await storage.close()
+        return with_hourly, without
+
+    with_hourly, without = _run(lambda: scenario())
+    assert with_hourly["hourly"] == [
+        (BASE, 2, 15),
+        (BASE + 2 * HOUR, 1, 20),
+    ]
+    assert without["hourly"] == []
+
+
 def test_purge_hourly(tmp_path):
     now = BASE + 2 * HOUR + ROLLUP_LAG_SECONDS + 1
 
