@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from core.models import (
+from .models import (
     SCOPE_GROUP,
     SCOPE_MEMBER,
     SCOPE_PRIVATE,

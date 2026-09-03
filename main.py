@@ -68,9 +68,7 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
     )
     from .core.requests import (
         REQUEST_PENDING,
-        approve,
         decision_text,
-        deny,
         describe,
         mark_notified,
         new_request,
@@ -85,6 +83,7 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
     )
     from .core.writer import UsageWriter
     from .services.cycle_service import CycleService
+    from .services.request_service import RequestService
 except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜底
     from api.routes import QuotaApiMixin
     from core.aggregator import Aggregator
@@ -126,9 +125,7 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
     )
     from core.requests import (
         REQUEST_PENDING,
-        approve,
         decision_text,
-        deny,
         describe,
         mark_notified,
         new_request,
@@ -143,6 +140,7 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
     )
     from core.writer import UsageWriter
     from services.cycle_service import CycleService
+    from services.request_service import RequestService
 
 PLUGIN_NAME = "astrbot_plugin_quota_hub"
 ADMIN_ONLY_TIP = "⚠️ 该指令仅管理员可用"
@@ -223,6 +221,10 @@ class QuotaHub(QuotaApiMixin, Star):
         # 周期 / 重置标记 / 重置次数的编排（缓存 + 落盘 + 聚合器同步）
         self.service = CycleService(
             self.storage, self.aggregator, self._now, self._resolve_quota, logger
+        )
+        # 申请审批 / 次数发放的编排（指令与中台共用；通知留在本类，依赖 context）
+        self.request_service = RequestService(
+            self.storage, self.service, self._now, logger
         )
         self._overrides: dict[ScopeKey, Override] = {}
         # 解析后配额的记忆化缓存：热路径每次判定要解析 2~3 个实体的多层覆盖，
@@ -1410,9 +1412,9 @@ class QuotaHub(QuotaApiMixin, Star):
         if not event.is_admin():
             yield event.plain_result(ADMIN_ONLY_TIP)
             return
-        req, error = await self._load_request(request_id)
-        if error is not None:
-            yield event.plain_result(error)
+        rid = self._parse_request_id(request_id)
+        if rid is None:
+            yield event.plain_result("用法：<申请ID> 必须是整数，用 /quota requests 查看")
             return
         count: int | None = None
         if amount is not None:
@@ -1422,20 +1424,14 @@ class QuotaHub(QuotaApiMixin, Star):
                 yield event.plain_result("用法：/quota approve <id> [数量]")
                 return
         try:
-            decided = approve(req, self._now(), normalize_id(event.get_sender_id()), count)
+            decided = await self._approve_request(
+                rid, count, normalize_id(event.get_sender_id())
+            )
         except ValueError as exc:
             yield event.plain_result(f"⚠️ {exc}")
             return
-        try:
-            await self.storage.update_request(decided)
-        except Exception as exc:  # noqa: BLE001
-            logger.error("quota_hub 更新申请 #%s 失败: %s", decided.id, exc)
-            yield event.plain_result("⚠️ 保存审批结果失败，详情见服务端日志")
-            return
         key = ScopeKey(decided.scope, decided.group_id, decided.user_id)
-        short = decided.granted if decided.window == WINDOW_SHORT else 0
-        state = await self.service.grant(key, short, decided.granted - short)
-        await self._notify_requester(decided)
+        state = self.service.state_of(key)
         yield event.plain_result(
             f"✅ 已批准 #{decided.id}：发放 {decided.granted} 次"
             f"{WINDOW_LABELS.get(decided.window, decided.window)}重置；"
@@ -1455,27 +1451,19 @@ class QuotaHub(QuotaApiMixin, Star):
         if not event.is_admin():
             yield event.plain_result(ADMIN_ONLY_TIP)
             return
-        req, error = await self._load_request(request_id)
-        if error is not None:
-            yield event.plain_result(error)
+        rid = self._parse_request_id(request_id)
+        if rid is None:
+            yield event.plain_result("用法：<申请ID> 必须是整数，用 /quota requests 查看")
             return
         try:
-            decided = deny(
-                req,
-                self._now(),
-                normalize_id(event.get_sender_id()),
+            decided = await self._deny_request(
+                rid,
                 self._join_words([r1, r2, r3, r4]),
+                normalize_id(event.get_sender_id()),
             )
         except ValueError as exc:
             yield event.plain_result(f"⚠️ {exc}")
             return
-        try:
-            await self.storage.update_request(decided)
-        except Exception as exc:  # noqa: BLE001
-            logger.error("quota_hub 更新申请 #%s 失败: %s", decided.id, exc)
-            yield event.plain_result("⚠️ 保存审批结果失败，详情见服务端日志")
-            return
-        await self._notify_requester(decided)
         yield event.plain_result(f"✅ 已拒绝 #{decided.id}")
 
     @quota_root.command("grant")
@@ -1511,13 +1499,13 @@ class QuotaHub(QuotaApiMixin, Star):
         except (TypeError, ValueError):
             yield event.plain_result(usage)
             return
-        now = self._now()
-        await self.service.touch(key, now)
-        if not self.service.is_active(key, now):
-            # 开窗不补满、到期才补满：没有周期时发放的次数会在到期补满时被抹掉
-            yield event.plain_result("⚠️ 该实体当前没有进行中的周期，无法发放")
+        try:
+            # 开窗不补满、到期才补满：没有周期时发放的次数会在到期补满时被抹掉，
+            # 故 _grant_to 在没有进行中的周期时直接抛 ValueError
+            state = await self._grant_to(key, short, long)
+        except ValueError as exc:
+            yield event.plain_result(f"⚠️ {exc}")
             return
-        state = await self.service.grant(key, short, long)
         yield event.plain_result(
             f"✅ 已发放：短窗口 +{short}、长窗口 +{long}；该实体现有短 "
             f"{state.short_allowance} / 长 {state.long_allowance} 次"
@@ -1646,23 +1634,34 @@ class QuotaHub(QuotaApiMixin, Star):
 
     # --- 申请辅助 / 通知 ------------------------------------------------
 
-    async def _load_request(self, request_id: Any) -> tuple[Any, str | None]:
-        """按 ID 取申请并做惰性作废检查，返回 ``(申请, 错误文案)``。"""
+    @staticmethod
+    def _parse_request_id(value: Any) -> int | None:
+        """指令里的 ``<申请ID>``：非整数返回 ``None``，由调用方回用法提示。"""
         try:
-            rid = int(request_id)
+            return int(value)
         except (TypeError, ValueError):
-            return None, "用法：<申请ID> 必须是整数，用 /quota requests 查看"
-        try:
-            req = await self.storage.get_request(rid)
-        except Exception as exc:  # noqa: BLE001
-            logger.error("quota_hub 读取申请 #%s 失败: %s", rid, exc)
-            return None, "⚠️ 读取申请失败，详情见服务端日志"
-        if req is None:
-            return None, f"⚠️ 未找到申请 #{rid}"
-        fresh = await self.service.refresh_request(req)
-        if fresh is None:
-            return None, f"⚠️ 申请 #{rid} 所在周期已结束，已自动作废"
-        return fresh, None
+            return None
+
+    # --- 共用业务方法（指令与数据中台走同一条路径）----------------------
+    # 失败一律抛 ``ValueError(中文原因)``：指令层转 ``⚠️ {exc}``，API 层转 ``_err``。
+
+    async def _approve_request(
+        self, request_id: int, amount: int | None, admin_id: str
+    ) -> Any:
+        """批准申请：发放次数到申请实体的当前周期，并把结果推给申请者。"""
+        decided = await self.request_service.approve(request_id, amount, admin_id)
+        await self._notify_requester(decided)
+        return decided
+
+    async def _deny_request(self, request_id: int, note: str, admin_id: str) -> Any:
+        """拒绝申请，并把结果推给申请者。"""
+        decided = await self.request_service.deny(request_id, note, admin_id)
+        await self._notify_requester(decided)
+        return decided
+
+    async def _grant_to(self, key: ScopeKey, short: int, long: int) -> Any:
+        """为实体的当前周期发放重置次数（没有进行中的周期时抛 ``ValueError``）。"""
+        return await self.request_service.grant_to(key, short, long)
 
     @staticmethod
     def _join_words(values: list[Any], limit: int = 100) -> str:

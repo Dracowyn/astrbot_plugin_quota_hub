@@ -77,7 +77,8 @@ body {
 
 #refresh { margin-left: auto; }
 
-main { padding: 22px 20px 40px; max-width: 1120px; margin: 0 auto; }
+/* 表格列较多（短窗口 / 长窗口 / 到期 / 剩余重置），放宽正文宽度以减少横向滚动 */
+main { padding: 22px 20px 40px; max-width: 1320px; margin: 0 auto; }
 .tab-panel { display: none; }
 .tab-panel.active { display: block; }
 
@@ -176,12 +177,27 @@ tbody tr:last-child td { border-bottom: none; }
 th:first-child, td:first-child { width: 100%; }
 th:not(:first-child), td:not(:first-child) { white-space: nowrap; }
 th:last-child, td:last-child { text-align: right; }
+/* 列多时表格会横向滚动，把操作列吸在右侧，保证按钮始终可点 */
+.table-wrap th:last-child, .table-wrap td:last-child { position: sticky; right: 0; z-index: 1; background: var(--panel); box-shadow: -12px 0 12px -12px rgba(0, 0, 0, .7); }
+.table-wrap thead th:last-child { z-index: 2; }
+.table-wrap tbody tr:hover td:last-child { background: var(--panel-2); }
 td.id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+/* 申请 / 重置日志表首列是编号与时间，弹性列改为第二列「实体」 */
+table.flex-2nd th:first-child, table.flex-2nd td:first-child { width: auto; white-space: nowrap; }
+table.flex-2nd th:nth-child(2), table.flex-2nd td:nth-child(2) { width: 100%; white-space: normal; }
+/* 理由 / 备注等自由文本：单行截断，完整内容看 title */
+.clip { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+/* 成员弹窗的长窗口合并列 */
+.long-pair { font-variant-numeric: tabular-nums; color: var(--muted); }
 .badge {
   display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 999px;
   background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(91, 141, 239, .28);
   margin-left: 6px; vertical-align: middle;
 }
+.badge.warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(224, 165, 40, .3); }
+.badge.ok { background: var(--accent2-soft); color: var(--accent-2); border-color: rgba(67, 197, 158, .3); }
+.badge.danger { background: var(--danger-soft); color: var(--danger); border-color: rgba(229, 89, 78, .3); }
+.badge.mute { background: var(--panel-2); color: var(--muted); border-color: var(--border); }
 
 .meter { display: flex; align-items: center; gap: 10px; }
 .meter .track { flex: 0 0 96px; width: 96px; height: 7px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
@@ -189,6 +205,9 @@ td.id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .meter .fill.warn { background: linear-gradient(90deg, #c98c1a, var(--warn)); }
 .meter .fill.full { background: linear-gradient(90deg, #c84236, var(--danger)); }
 .meter .num { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+/* 表格内的进度条收窄：一行最多 4 个 meter，96px 会把操作列挤出可视区 */
+td .meter { gap: 8px; }
+td .meter .track { flex: 0 0 64px; width: 64px; }
 .inf { color: var(--muted); }
 
 button { font-family: inherit; }
@@ -243,10 +262,18 @@ button { font-family: inherit; }
 .modal.hidden { display: none; }
 /* 配额编辑可从成员弹窗内唤起，须叠在成员弹窗（z-index:10）之上；
    确认弹窗再高一层，保证任何二次确认始终可见可点。 */
-#modal { z-index: 12; }
-#confirm-modal { z-index: 14; }
+#modal, #reset-modal, #grant-modal { z-index: 12; }
+#confirm-modal, #prompt-modal { z-index: 14; }
 .modal-card { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 14px; padding: 22px; width: 380px; max-width: 92vw; max-height: calc(100vh - 32px); overflow-y: auto; box-shadow: var(--shadow-md); }
-.modal-card.wide { width: 680px; }
+/* 成员表列较多（含长窗口与剩余重置），弹窗放宽以减少横向滚动 */
+.modal-card.wide { width: min(1280px, 92vw); }
+/* 单选项（重置弹窗）：整行可点，选中态描边高亮 */
+.modal-card label.pick { flex-direction: row; align-items: flex-start; gap: 10px; border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; cursor: pointer; transition: border-color .12s, background .12s; }
+.modal-card label.pick:hover { border-color: var(--border-strong); }
+.modal-card label.pick:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.modal-card label.pick input[type="radio"] { width: auto; margin-top: 2px; flex: none; }
+.modal-card label.pick span { display: flex; flex-direction: column; gap: 3px; }
+.modal-card label.pick small { color: var(--muted); line-height: 1.5; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .modal-head h3 { margin: 0; }
 .modal-head-actions { display: flex; gap: 8px; }

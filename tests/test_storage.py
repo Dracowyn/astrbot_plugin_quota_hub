@@ -215,10 +215,10 @@ def test_dashboard_aggregates(tmp_path):
         return groups, members, users, overview
 
     groups, members, users, overview = _run(lambda: scenario())
-    assert dict((g, (c, t)) for g, c, t in groups) == {"g1": (2, 150)}
-    assert dict((u, (c, t)) for u, c, t in members) == {"u1": (1, 100), "u2": (1, 50)}
+    assert {g: (c, t) for g, c, t in groups} == {"g1": (2, 150)}
+    assert {u: (c, t) for u, c, t in members} == {"u1": (1, 100), "u2": (1, 50)}
     # u1 跨私聊+群：2 次 130 token
-    assert dict((u, (c, t)) for u, c, t in users)["u1"] == (2, 130)
+    assert {u: (c, t) for u, c, t in users}["u1"] == (2, 130)
     assert overview["total_calls"] == 3
     assert overview["total_tokens"] == 180
     assert overview["active_groups"] == 1

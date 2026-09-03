@@ -15,7 +15,7 @@ from quart import request
 from astrbot.api import logger
 
 try:  # 部署时作为 data.plugins.<name>.api.routes 加载
-    from ..core.cycles import ACTOR_DASHBOARD
+    from ..core.cycles import ACTOR_DASHBOARD, CycleState
     from ..core.models import (
         OVERRIDE_SCOPES,
         SCOPE_GROUP,
@@ -32,9 +32,10 @@ try:  # 部署时作为 data.plugins.<name>.api.routes 加载
         normalize_id,
     )
     from ..core.quota import merge_fields
+    from ..core.requests import REQUEST_PENDING, ResetRequest
     from ..core.windows import SECONDS_PER_DAY, reset_in_seconds
 except ImportError:  # 插件根目录在 sys.path 时的兜底
-    from core.cycles import ACTOR_DASHBOARD
+    from core.cycles import ACTOR_DASHBOARD, CycleState
     from core.models import (
         OVERRIDE_SCOPES,
         SCOPE_GROUP,
@@ -51,7 +52,26 @@ except ImportError:  # 插件根目录在 sys.path 时的兜底
         normalize_id,
     )
     from core.quota import merge_fields
+    from core.requests import REQUEST_PENDING, ResetRequest
     from core.windows import SECONDS_PER_DAY, reset_in_seconds
+
+# 取值解析与序列化都在 serializers（纯函数，无 astrbot / quart 依赖）
+from .serializers import (
+    clamp_limit,
+    non_negative_int,
+    opt_int,
+    optional_positive_int,
+    parse_override_fields,
+    positive_int,
+    serialize_cycle,
+    serialize_log_entry,
+    serialize_override,
+    serialize_quota,
+    serialize_request,
+)
+
+# 一次取全量待审批申请的上限：每个实体同时只能有一条待审批，故足以覆盖列表页
+PENDING_SCAN_LIMIT = 1000
 
 # AstrBot 标准响应信封：{status, message, data}。Dashboard bridge 在 status==ok 时把
 # data 字段直接 resolve 给前端，status==error 时以 message reject（见 plugin_page_bridge.js）。
@@ -69,69 +89,6 @@ def _fail(message: str, exc: Exception) -> dict:
     return _err(f"{message}，详情见服务端日志")
 
 
-def _opt_int(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _opt_float(value: Any) -> float | None:
-    if value is None or value == "":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _serialize_quota(q: Quota) -> dict:
-    return {
-        "call_limit": q.call_limit,
-        "token_limit": q.token_limit,
-        "window_hours": q.window_hours,
-        "enabled": q.enabled,
-        "fallback_provider_id": q.fallback_provider_id,
-        "fallback_call_limit": q.fallback_call_limit,
-        "fallback_token_limit": q.fallback_token_limit,
-        "long_calls": q.long_calls,
-        "long_tokens": q.long_tokens,
-        "long_window_days": q.long_window_days,
-        "self_reset_short": q.self_reset_short,
-        "self_reset_long": q.self_reset_long,
-    }
-
-
-def _serialize_override(ov: Override) -> dict:
-    return {
-        "scope": ov.scope,
-        "group_id": ov.group_id,
-        "user_id": ov.user_id,
-        "call_limit": ov.call_limit,
-        "token_limit": ov.token_limit,
-        "window_hours": ov.window_hours,
-        "enabled": ov.enabled,
-        "fallback_provider_id": ov.fallback_provider_id,
-        "fallback_call_limit": ov.fallback_call_limit,
-        "fallback_token_limit": ov.fallback_token_limit,
-        "long_calls": ov.long_calls,
-        "long_tokens": ov.long_tokens,
-        "long_window_days": ov.long_window_days,
-        "self_reset_short": ov.self_reset_short,
-        "self_reset_long": ov.self_reset_long,
-    }
-
-
-def _opt_str(value: Any) -> str | None:
-    """空串视为「回落默认」(None)，否则取去空白后的字符串。"""
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
 class QuotaApiMixin:
     """Web API 处理器集合。依赖主类提供的属性/方法见各处 ``self.*`` 调用。"""
 
@@ -147,6 +104,11 @@ class QuotaApiMixin:
             ("override", self.api_set_override, ["POST"], "设置覆盖"),
             ("override/delete", self.api_delete_override, ["POST"], "删除覆盖"),
             ("reset", self.api_reset, ["POST"], "重置用量"),
+            ("reset_log", self.api_reset_log, ["GET"], "重置日志"),
+            ("requests", self.api_requests, ["GET"], "重置次数申请列表"),
+            ("request/approve", self.api_approve_request, ["POST"], "批准申请"),
+            ("request/deny", self.api_deny_request, ["POST"], "拒绝申请"),
+            ("grant", self.api_grant, ["POST"], "发放重置次数"),
             ("remark", self.api_set_remark, ["POST"], "设置备注"),
             ("lists", self.api_get_lists, ["GET"], "监控/白名单"),
             ("lists", self.api_save_lists, ["POST"], "保存名单"),
@@ -216,6 +178,49 @@ class QuotaApiMixin:
             )
         return deltas
 
+    async def _pending_by_key(self) -> dict[ScopeKey, ResetRequest]:
+        """一次取全量待审批申请并按实体建索引（列表页避免逐行 SELECT）。每个实体
+        同时只能有一条待审批申请，故按键覆盖不丢数据；查询失败只记日志并返回空表
+        （申请徽标缺失不应让整张用量表打不开）。
+        """
+        try:
+            rows = await self.storage.list_requests(REQUEST_PENDING, PENDING_SCAN_LIMIT)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("quota_hub 读取待审批申请失败: %s", exc)
+            return {}
+        return {ScopeKey(r.scope, r.group_id, r.user_id): r for r in rows}
+
+    async def _cycle_of(
+        self,
+        key: ScopeKey,
+        quota: Quota,
+        now: float,
+        pending: dict[ScopeKey, ResetRequest] | None = None,
+    ) -> dict:
+        """某实体的周期快照。取数前先 ``touch``（到期是惰性的）；``pending`` 是一次
+        取齐的待审批索引，只有命中的行才做 ``refresh_request``（内部再次推进到期并
+        落盘作废），未命中的行不额外查库。
+        """
+        state = await self.service.touch(key, now)
+        req = (pending or {}).get(key)
+        if req is not None:
+            req = await self.service.refresh_request(req)
+            state = self.service.state_of(key, quota)
+        long_calls, long_tokens = self.aggregator.long_usage(key)
+        return serialize_cycle(
+            state, long_calls, long_tokens, self.service.long_end(key, quota), req
+        )
+
+    async def _entity_cycle(
+        self, key: ScopeKey, quota: Quota, state: CycleState
+    ) -> dict:
+        """已知最新状态的实体周期快照（写操作的返回值）；待审批申请单独查一次。"""
+        pending = await self.service.pending_request(key)
+        long_calls, long_tokens = self.aggregator.long_usage(key)
+        return serialize_cycle(
+            state, long_calls, long_tokens, self.service.long_end(key, quota), pending
+        )
+
     async def api_overview(self) -> dict:
         try:
             window_hours = self._window_hours()
@@ -252,7 +257,7 @@ class QuotaApiMixin:
         """长周期历史统计：小时级汇总（长期保留）+ 未固化明细合并口径。"""
         try:
             # 上限 3650 有意宽于 UI 暴露的 24h/7/30/90/365，供脚本直连取更长范围
-            raw_days = _opt_int(request.args.get("days"))
+            raw_days = opt_int(request.args.get("days"))
             days = 30 if raw_days is None else raw_days
             days = min(max(days, 1), 3650)
             now = self._now()
@@ -316,7 +321,8 @@ class QuotaApiMixin:
         try:
             await self._refresh_group_names()  # 节流：经协议批量刷新群名
             window_hours = self._window_hours()
-            cutoff = self._now() - window_hours * 3600
+            now = self._now()
+            cutoff = now - window_hours * 3600
             totals = {g: (c, t) for g, c, t in await self.storage.group_totals(cutoff)}
             # 并入仅有覆盖（含群成员默认覆盖）、暂无用量的群
             for key in self._overrides:
@@ -329,11 +335,13 @@ class QuotaApiMixin:
             since_marker = await self._usage_since_markers(
                 [ScopeKey(SCOPE_GROUP, gid, "") for gid in totals], cutoff
             )
+            pending = await self._pending_by_key()
             rows = []
             for gid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_GROUP, gid, "")
                 calls, tokens = since_marker.get(key, (calls, tokens))
                 ov = self._overrides.get(key)
+                quota = self._resolve_quota(key)
                 rows.append(
                     {
                         "group_id": gid,
@@ -341,19 +349,21 @@ class QuotaApiMixin:
                         "remark": self._group_remarks.get(gid, ""),
                         "calls": calls,
                         "tokens": tokens,
-                        "quota": _serialize_quota(self._resolve_quota(key)),
-                        "override": _serialize_override(ov) if ov else None,
+                        "quota": serialize_quota(quota),
+                        "override": serialize_override(ov) if ov else None,
                         "has_override": ov is not None,
                         "has_member_default": (
                             ScopeKey(SCOPE_MEMBER_DEFAULT, gid, "") in self._overrides
                         ),
+                        "cycle": await self._cycle_of(key, quota, now, pending),
                     }
                 )
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
             return _ok(
                 {
+                    "now": now,
                     "window_hours": window_hours,
-                    "defaults": _serialize_quota(self._defaults_for(SCOPE_GROUP)),
+                    "defaults": serialize_quota(self._defaults_for(SCOPE_GROUP)),
                     "groups": rows,
                 }
             )
@@ -363,7 +373,8 @@ class QuotaApiMixin:
     async def api_users(self) -> dict:
         try:
             window_hours = self._window_hours()
-            cutoff = self._now() - window_hours * 3600
+            now = self._now()
+            cutoff = now - window_hours * 3600
             totals = {u: (c, t) for u, c, t in await self.storage.user_totals(cutoff)}
             # 并入仅有覆盖（含用户级成员默认覆盖）、暂无用量的用户
             for key in self._overrides:
@@ -376,6 +387,7 @@ class QuotaApiMixin:
             deltas = await self._marked_deltas(
                 [ScopeKey(SCOPE_PRIVATE, "", uid) for uid in totals], cutoff
             )
+            pending = await self._pending_by_key()
             rows = []
             for uid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_PRIVATE, "", uid)
@@ -384,18 +396,20 @@ class QuotaApiMixin:
                 tokens = max(0, tokens - drop_tokens)
                 ov = self._overrides.get(key)
                 ud = self._overrides.get(ScopeKey(SCOPE_USER_DEFAULT, "", uid))
+                quota = self._resolve_quota(key)
                 rows.append(
                     {
                         "user_id": uid,
                         "name": self._user_names.get(uid, ""),
                         "calls": calls,
                         "tokens": tokens,
-                        "private_quota": _serialize_quota(self._resolve_quota(key)),
-                        "override": _serialize_override(ov) if ov else None,
+                        "private_quota": serialize_quota(quota),
+                        "cycle": await self._cycle_of(key, quota, now, pending),
+                        "override": serialize_override(ov) if ov else None,
                         "has_override": ov is not None,
                         # 用户级成员默认（该用户在所有群的成员配额默认值）
                         "user_default_override": (
-                            _serialize_override(ud) if ud else None
+                            serialize_override(ud) if ud else None
                         ),
                         "has_user_default": ud is not None,
                     }
@@ -403,11 +417,12 @@ class QuotaApiMixin:
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
             return _ok(
                 {
+                    "now": now,
                     "window_hours": window_hours,
-                    "defaults": _serialize_quota(self._defaults_for(SCOPE_PRIVATE)),
+                    "defaults": serialize_quota(self._defaults_for(SCOPE_PRIVATE)),
                     # 「群内默认」编辑弹窗的占位提示（全局成员默认；具体群还可能
                     # 有 member_default 层，占位仅供参考）
-                    "member_defaults": _serialize_quota(
+                    "member_defaults": serialize_quota(
                         self._defaults_for(SCOPE_MEMBER)
                     ),
                     "users": rows,
@@ -440,6 +455,7 @@ class QuotaApiMixin:
             since_marker = await self._usage_since_markers(
                 [ScopeKey(SCOPE_MEMBER, group_id, uid) for uid in totals], cutoff
             )
+            pending = await self._pending_by_key()
             rows = []
             for uid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_MEMBER, group_id, uid)
@@ -458,10 +474,11 @@ class QuotaApiMixin:
                         "name": name,
                         "calls": calls,
                         "tokens": tokens,
-                        "quota": _serialize_quota(quota),
-                        "override": _serialize_override(ov) if ov else None,
+                        "quota": serialize_quota(quota),
+                        "override": serialize_override(ov) if ov else None,
                         "has_override": ov is not None,
                         "reset_in": reset_in_seconds(oldest, now, quota.window_hours),
+                        "cycle": await self._cycle_of(key, quota, now, pending),
                     }
                 )
             rows.sort(key=lambda r: (r["tokens"], r["calls"]), reverse=True)
@@ -469,20 +486,21 @@ class QuotaApiMixin:
             md_ov = self._overrides.get(ScopeKey(SCOPE_MEMBER_DEFAULT, group_id, ""))
             return _ok(
                 {
+                    "now": now,
                     "window_hours": window_hours,
                     "group_id": group_id,
                     "group_name": self._group_names.get(group_id, ""),
                     "group_remark": self._group_remarks.get(group_id, ""),
-                    "group_quota": _serialize_quota(self._resolve_quota(group_key)),
+                    "group_quota": serialize_quota(self._resolve_quota(group_key)),
                     # 成员编辑弹窗的占位默认：全局成员默认 + 本群成员默认覆盖
-                    "defaults": _serialize_quota(
+                    "defaults": serialize_quota(
                         self._member_defaults_for_group(group_id)
                     ),
                     # 「成员默认配额」编辑弹窗用：现有覆盖 + 其占位（全局成员默认）
                     "member_default_override": (
-                        _serialize_override(md_ov) if md_ov else None
+                        serialize_override(md_ov) if md_ov else None
                     ),
-                    "global_member_defaults": _serialize_quota(
+                    "global_member_defaults": serialize_quota(
                         self._defaults_for(SCOPE_MEMBER)
                     ),
                     "members": rows,
@@ -494,7 +512,7 @@ class QuotaApiMixin:
     async def api_overrides(self) -> dict:
         try:
             return _ok(
-                {"overrides": [_serialize_override(ov) for ov in self._overrides.values()]}
+                {"overrides": [serialize_override(ov) for ov in self._overrides.values()]}
             )
         except Exception as exc:  # noqa: BLE001
             return _fail("获取覆盖失败", exc)
@@ -522,7 +540,7 @@ class QuotaApiMixin:
         if scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT):
             user_id = ""
         try:
-            parsed = self._parse_override_fields(data)
+            parsed = parse_override_fields(data, self._fallback_provider_exists)
         except ValueError as exc:
             return _err(str(exc))
         # 只用请求体里**出现过**的键：中台的配额弹窗与长窗口 / 重置次数是两套表单，
@@ -533,54 +551,7 @@ class QuotaApiMixin:
             await self._set_override(merged)
         except Exception as exc:  # noqa: BLE001
             return _fail("保存覆盖失败", exc)
-        return _ok(_serialize_override(merged))
-
-    def _parse_override_fields(self, data: dict) -> dict[str, Any]:
-        """把请求体里出现的覆盖字段解析成 ``Override`` 关键字参数（缺席的键不出现）。
-
-        非法值抛 ``ValueError``，由调用方转成错误信封。
-        """
-        parsed: dict[str, Any] = {}
-        if "enabled" in data:
-            parsed["enabled"] = bool(data.get("enabled"))
-        if "call_limit" in data:
-            parsed["call_limit"] = _opt_int(data.get("call_limit"))
-        if "token_limit" in data:
-            parsed["token_limit"] = _opt_int(data.get("token_limit"))
-        if "window_hours" in data:
-            window_hours = _opt_float(data.get("window_hours"))
-            if window_hours is not None and window_hours <= 0:
-                raise ValueError("window_hours 必须大于 0")
-            parsed["window_hours"] = window_hours
-        if "fallback_provider_id" in data:
-            provider = _opt_str(data.get("fallback_provider_id"))
-            if provider and not self._fallback_provider_exists(provider):
-                raise ValueError(f"未找到备用模型供应商：{provider}")
-            parsed["fallback_provider_id"] = provider
-        for key in ("fallback_call_limit", "fallback_token_limit"):
-            if key in data:
-                value = _opt_int(data.get(key))
-                if value is not None and value < 0:
-                    raise ValueError("备用模型额外额度不能为负")
-                parsed[key] = value
-        for key in ("long_calls", "long_tokens"):
-            if key in data:
-                value = _opt_int(data.get(key))
-                if value is not None and value < -1:
-                    raise ValueError("长窗口上限需大于等于 -1（-1 表示不限）")
-                parsed[key] = value
-        if "long_window_days" in data:
-            days = _opt_float(data.get("long_window_days"))
-            if days is not None and days <= 0:
-                raise ValueError("long_window_days 必须大于 0")
-            parsed["long_window_days"] = days
-        for key in ("self_reset_short", "self_reset_long"):
-            if key in data:
-                value = _opt_int(data.get(key))
-                if value is not None and value < 0:
-                    raise ValueError("自助重置次数不能为负")
-                parsed[key] = value
-        return parsed
+        return _ok(serialize_override(merged))
 
     async def api_delete_override(self) -> dict:
         data = await request.get_json(silent=True)
@@ -607,6 +578,16 @@ class QuotaApiMixin:
             return _err("无效 scope")
         group_id = normalize_id(data.get("group_id"))
         user_id = normalize_id(data.get("user_id"))
+        # 与 override / grant 端点一致：清掉与作用域无关的 id 分量并校验必填，
+        # 避免对幻影实体写状态与日志
+        if scope == SCOPE_PRIVATE:
+            group_id = ""
+        if scope == SCOPE_GROUP:
+            user_id = ""
+        if scope in (SCOPE_PRIVATE, SCOPE_MEMBER) and not user_id:
+            return _err("重置需要 user_id")
+        if scope in (SCOPE_GROUP, SCOPE_MEMBER) and not group_id:
+            return _err("重置需要 group_id")
         window = str(data.get("window") or WINDOW_SHORT).strip().lower()
         if window not in VALID_WINDOWS:
             return _err("window 必须是 short 或 long")
@@ -617,6 +598,129 @@ class QuotaApiMixin:
         except Exception as exc:  # noqa: BLE001
             return _fail("重置失败", exc)
         return _ok({"reset": True, "window": window})
+
+    async def api_reset_log(self) -> dict:
+        """最近的重置日志（默认 100 条，最多 500）。"""
+        try:
+            limit = clamp_limit(request.args.get("limit"))
+            entries = await self.storage.list_reset_log(limit)
+            rows = [self._log_row(entry) for entry in entries]
+            return _ok({"now": self._now(), "entries": rows})
+        except Exception as exc:  # noqa: BLE001
+            return _fail("获取重置日志失败", exc)
+
+    # --- 重置次数申请 ---------------------------------------------------
+
+    async def api_requests(self) -> dict:
+        """申请列表：默认只看待审批（``status=all`` 看全部，含已决与已作废）。"""
+        status = str(request.args.get("status") or REQUEST_PENDING).strip().lower()
+        if status not in (REQUEST_PENDING, "all"):
+            return _err("status 只能是 pending 或 all")
+        try:
+            rows = await self.storage.list_requests(
+                None if status == "all" else REQUEST_PENDING,
+                clamp_limit(request.args.get("limit")),
+            )
+            fresh = await self._refresh_rows(rows, keep_void=status == "all")
+            return _ok({"now": self._now(), "requests": fresh})
+        except Exception as exc:  # noqa: BLE001
+            return _fail("获取申请列表失败", exc)
+
+    async def _refresh_rows(self, rows: Iterable[Any], *, keep_void: bool) -> list[dict]:
+        """对待审批行逐条做惰性作废检查，再序列化。``refresh_request`` 返回
+        ``None`` 表示这条已被落盘作废：待审批视图剔除，全部视图重新读回该行。
+        """
+        result: list[dict] = []
+        for row in rows:
+            req = row
+            if req.status == REQUEST_PENDING:
+                fresh = await self.service.refresh_request(req)
+                if fresh is None:
+                    if not keep_void:
+                        continue
+                    fresh = await self.storage.get_request(req.id) or req
+                req = fresh
+            result.append(self._request_row(req))
+        return result
+
+    async def api_approve_request(self) -> dict:
+        """批准一条申请（``amount`` 为空表示按申请数量发放）。"""
+        data = await request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return _err("请求体必须是 JSON 对象")
+        try:
+            request_id = positive_int(data.get("id"), "id")
+            amount = optional_positive_int(data.get("amount"), "amount")
+        except ValueError as exc:
+            return _err(str(exc))
+        try:
+            # 与 /quota approve 共用同一业务方法；中台操作的 admin_id 用 dashboard
+            decided = await self._approve_request(request_id, amount, ACTOR_DASHBOARD)
+        except ValueError as exc:
+            return _err(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return _fail("批准申请失败", exc)
+        return _ok({"request": self._request_row(decided)})
+
+    async def api_deny_request(self) -> dict:
+        """拒绝一条申请（``note`` 为可选理由，会展示给申请者）。"""
+        data = await request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return _err("请求体必须是 JSON 对象")
+        try:
+            request_id = positive_int(data.get("id"), "id")
+        except ValueError as exc:
+            return _err(str(exc))
+        note = str(data.get("note") or "").strip()[:100]
+        try:
+            decided = await self._deny_request(request_id, note, ACTOR_DASHBOARD)
+        except ValueError as exc:
+            return _err(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return _fail("拒绝申请失败", exc)
+        return _ok({"request": self._request_row(decided)})
+
+    async def api_grant(self) -> dict:
+        """为私聊 / 群成员实体的当前周期发放重置次数。"""
+        data = await request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return _err("请求体必须是 JSON 对象")
+        scope = str(data.get("scope") or "").strip()
+        if scope not in (SCOPE_PRIVATE, SCOPE_MEMBER):
+            return _err("scope 必须是 private 或 member")
+        group_id = normalize_id(data.get("group_id"))
+        user_id = normalize_id(data.get("user_id"))
+        if not user_id:
+            return _err("发放需要 user_id")
+        if scope == SCOPE_MEMBER and not group_id:
+            return _err("member 发放需要 group_id")
+        if scope == SCOPE_PRIVATE:  # 清掉与作用域无关的键分量
+            group_id = ""
+        try:
+            short = non_negative_int(data.get("short"), "short")
+            long = non_negative_int(data.get("long"), "long")
+        except ValueError as exc:
+            return _err(str(exc))
+        key = ScopeKey(scope, group_id, user_id)
+        try:
+            # 与 /quota grant 共用同一业务方法（没有进行中的周期时抛 ValueError）
+            state = await self._grant_to(key, short, long)
+            quota = self._resolve_quota(key)
+            return _ok({"cycle": await self._entity_cycle(key, quota, state)})
+        except ValueError as exc:
+            return _err(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return _fail("发放失败", exc)
+
+    def _request_row(self, req: ResetRequest) -> dict:
+        return serialize_request(
+            req, self._group_names, self._group_remarks, self._user_names
+        )
+
+    def _log_row(self, entry: Any) -> dict:
+        return serialize_log_entry(
+            entry, self._group_names, self._group_remarks, self._user_names
+        )
 
     async def api_set_remark(self) -> dict:
         data = await request.get_json(silent=True)

@@ -16,8 +16,12 @@ const state = {
   defaults: { group: {}, private: {}, member: {}, member_default: {}, user_default: {} },
   memberDefault: null, // 当前打开的群的「成员默认配额」覆盖（null=未设置）
   providers: [], // 可用聊天模型供应商 [{id,label}]，供回退模型下拉
+  // 服务端当前时刻（列表接口返回），用于算「距到期」，避免受本机时钟偏差影响
+  now: Date.now() / 1000,
   // 历史统计页：时间范围 / 指标 / 排行与分布的视图切换 / 最近一次接口数据
   history: { days: 30, metric: "tokens", top: "groups", share: "models", data: null },
+  // 申请与重置页：申请列表的筛选状态 / 两块数据
+  requests: { status: "pending", rows: [], log: [] },
 };
 
 // ---------------------------------------------------------------- 工具
@@ -35,16 +39,37 @@ const fmt = (n) => Number(n || 0).toLocaleString("en-US");
 // 百万级以上缩写为 k/M 防止卡片/表格溢出，精确值由调用方放 title 悬停提示
 const numDisp = (n) => (Math.abs(Number(n) || 0) >= 1e6 ? fmtCompact(n) : fmt(n));
 
-// 秒数 → 中文可读时长，与后端 windows.format_duration 口径一致（如 2小时15分钟）。
+// 秒数 → 中文可读时长，与后端 windows.format_duration 口径一致
+// （如 2小时15分钟、3天5小时）。长窗口以天计，故 24 小时以上进位到天级。
 function fmtDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0));
   if (total < 60) return `${total}秒`;
   const minutes = Math.floor(total / 60);
   if (minutes < 60) return `${minutes}分钟`;
   const hours = Math.floor(minutes / 60);
-  const rem = minutes % 60;
-  return rem ? `${hours}小时${rem}分钟` : `${hours}小时`;
+  if (hours < 24) {
+    const rem = minutes % 60;
+    return rem ? `${hours}小时${rem}分钟` : `${hours}小时`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours ? `${days}天${remHours}小时` : `${days}天`;
 }
+
+// 时间戳（秒）→ MM-DD HH:mm，按浏览器本地时区展示
+function fmtTime(ts) {
+  const n = Number(ts);
+  if (!n) return "—";
+  const d = new Date(n * 1000);
+  const p = (x) => String(x).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// 时间戳（秒）→ 完整本地时间，用作 title 悬停提示
+const fmtTimeFull = (ts) => (Number(ts) ? new Date(Number(ts) * 1000).toLocaleString() : "—");
+
+const WINDOW_LABELS = { short: "短窗口", long: "长窗口" };
+const windowLabel = (w) => WINDOW_LABELS[w] || String(w || "");
 
 let toastTimer = null;
 function toast(message, isError) {
@@ -128,6 +153,86 @@ $("#confirm-cancel").addEventListener("click", () => settleConfirm(false));
 $("#confirm-modal").addEventListener("click", (ev) => {
   if (ev.target.id === "confirm-modal") settleConfirm(false);
 });
+
+// 通用输入弹窗（沙箱同样禁用了原生 prompt）。取消返回 null，确定返回输入字符串。
+// opts：{ type:"text"|"number", min, step, placeholder }
+let promptResolve = null;
+function promptDialog(title, label, defaultValue, opts = {}) {
+  if (promptResolve) settlePrompt(null); // 结束上一个未决输入，避免 resolver 被覆盖而永挂
+  return new Promise((resolve) => {
+    promptResolve = resolve;
+    $("#prompt-title").textContent = title;
+    $("#prompt-label").textContent = label;
+    const input = $("#prompt-input");
+    input.type = opts.type === "number" ? "number" : "text";
+    input.min = opts.min != null ? String(opts.min) : "";
+    input.step = opts.step != null ? String(opts.step) : "1";
+    input.placeholder = opts.placeholder || "";
+    input.title = label;
+    input.value = defaultValue == null ? "" : String(defaultValue);
+    $("#prompt-modal").classList.remove("hidden");
+    input.focus();
+    input.select();
+  });
+}
+function settlePrompt(value) {
+  $("#prompt-modal").classList.add("hidden");
+  const r = promptResolve;
+  promptResolve = null;
+  if (r) r(value);
+}
+$("#prompt-ok").addEventListener("click", () => settlePrompt($("#prompt-input").value));
+$("#prompt-cancel").addEventListener("click", () => settlePrompt(null));
+$("#prompt-modal").addEventListener("click", (ev) => {
+  if (ev.target.id === "prompt-modal") settlePrompt(null);
+});
+$("#prompt-input").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") settlePrompt($("#prompt-input").value);
+  else if (ev.key === "Escape") settlePrompt(null);
+});
+
+// ---------------------------------------------------------------- 周期相关单元格
+
+// 长窗口到期列：无进行中周期显示「—」，否则 MM-DD HH:mm + 「约 X 后到期」提示
+function expireCell(cycle) {
+  const end = Number(cycle && cycle.long_end);
+  if (!end) return `<span class="muted" title="尚未开窗，首次计入用量时开始新周期">—</span>`;
+  const left = end - Number(state.now || 0);
+  const tip =
+    left > 0
+      ? `约 ${fmtDuration(left)}后到期（${fmtTimeFull(end)}）`
+      : `已到期（${fmtTimeFull(end)}），下次调用开新周期`;
+  return `<span title="${esc(tip)}">${esc(fmtTime(end))}</span>`;
+}
+
+// 剩余自助重置次数列：「短 N · 长 M」，有待审批申请时追加「申请中」徽标
+function allowanceCell(cycle) {
+  if (!cycle) return `<span class="muted">—</span>`;
+  const short = Number(cycle.short_allowance) || 0;
+  const long = Number(cycle.long_allowance) || 0;
+  const base = `<span title="本周期内剩余的自助重置次数（短窗口 · 长窗口）">短 ${short} · 长 ${long}</span>`;
+  const req = cycle.pending_request;
+  if (!req) return base;
+  const tip = `待审批申请：${windowLabel(req.window)} +${Number(req.amount) || 0}${
+    req.reason ? `　理由：${req.reason}` : "　（无理由）"
+  }`;
+  return `${base}<span class="badge warn" title="${esc(tip)}">申请中</span>`;
+}
+
+// 成员弹窗的长窗口合并列：「调用 a/b · Token c/d」，不限用 ∞
+function longPairCell(cycle, quota) {
+  const c = cycle || {};
+  const q = quota || {};
+  // 合并列位置紧张，统一用 k/M 缩写，精确值放 title
+  const lim = (v) => (Number(v) < 0 ? "∞" : fmtCompact(v));
+  const exact = (v) => (Number(v) < 0 ? "不限" : fmt(v));
+  const calls = Number(c.long_calls) || 0;
+  const tokens = Number(c.long_tokens) || 0;
+  const tip = `长窗口累计：调用 ${fmt(calls)}/${exact(q.long_calls)}，Token ${fmt(tokens)}/${exact(q.long_tokens)}`;
+  return `<span class="long-pair" title="${esc(tip)}">调用 ${fmtCompact(calls)}/${lim(
+    q.long_calls,
+  )} · Token ${fmtCompact(tokens)}/${lim(q.long_tokens)}</span>`;
+}
 
 // ---------------------------------------------------------------- 概览 + 图表
 
@@ -772,11 +877,13 @@ async function loadTable() {
       const data = await call("GET", "groups");
       state.groups = data.groups || [];
       state.defaults.group = data.defaults || {};
+      if (data.now) state.now = data.now;
     } else {
       const data = await call("GET", "users");
       state.users = data.users || [];
       state.defaults.private = data.defaults || {};
       state.defaults.user_default = data.member_defaults || {};
+      if (data.now) state.now = data.now;
     }
     renderTable();
     // 占比图用全量数据（不受筛选影响），故在此渲染而非 renderTable 内
@@ -807,7 +914,8 @@ function renderGroups() {
     return;
   }
   wrap.innerHTML = `<table><thead><tr>
-      <th>群</th><th>调用</th><th>Token</th><th>操作</th>
+      <th>群</th><th>短窗口调用</th><th>短窗口 Token</th>
+      <th>长窗口调用</th><th>长窗口 Token</th><th>长窗口到期</th><th>操作</th>
     </tr></thead><tbody>${rows
       .map(
         (r) => `<tr>
@@ -815,6 +923,9 @@ function renderGroups() {
           r.has_member_default ? "成员默认" : "")}</td>
         <td>${meter(r.calls, r.quota.call_limit)}</td>
         <td>${meter(r.tokens, r.quota.token_limit)}</td>
+        <td>${meter((r.cycle || {}).long_calls, r.quota.long_calls)}</td>
+        <td>${meter((r.cycle || {}).long_tokens, r.quota.long_tokens)}</td>
+        <td>${expireCell(r.cycle)}</td>
         <td>${[
           `<button type="button" class="mini-btn" data-act="members" data-g="${esc(r.group_id)}">成员</button>`,
           `<button type="button" class="mini-btn" data-act="edit" data-scope="group" data-g="${esc(r.group_id)}">配额</button>`,
@@ -834,7 +945,8 @@ function renderUsers() {
     return;
   }
   wrap.innerHTML = `<table><thead><tr>
-      <th>用户</th><th>调用(私聊额度)</th><th>Token(私聊额度)</th><th>操作</th>
+      <th>用户</th><th>私聊调用</th><th>私聊 Token</th>
+      <th>长窗口调用</th><th>长窗口 Token</th><th>到期</th><th>剩余重置</th><th>操作</th>
     </tr></thead><tbody>${rows
       .map(
         (r) => `<tr>
@@ -842,9 +954,14 @@ function renderUsers() {
           r.has_user_default ? "群内默认" : "")}</td>
         <td>${meter(r.calls, r.private_quota.call_limit)}</td>
         <td>${meter(r.tokens, r.private_quota.token_limit)}</td>
+        <td>${meter((r.cycle || {}).long_calls, r.private_quota.long_calls)}</td>
+        <td>${meter((r.cycle || {}).long_tokens, r.private_quota.long_tokens)}</td>
+        <td>${expireCell(r.cycle)}</td>
+        <td>${allowanceCell(r.cycle)}</td>
         <td>${[
           `<button type="button" class="mini-btn" data-act="edit" data-scope="private" data-u="${esc(r.user_id)}">配额</button>`,
           `<button type="button" class="mini-btn" data-act="edit" data-scope="user_default" data-u="${esc(r.user_id)}" title="该用户在所有群的成员默认配额">群内默认</button>`,
+          `<button type="button" class="mini-btn" data-act="grant" data-scope="private" data-u="${esc(r.user_id)}" title="为该用户私聊追加自助重置次数">发放</button>`,
           `<button type="button" class="mini-btn danger" data-act="reset" data-scope="private" data-u="${esc(r.user_id)}">重置</button>`,
         ].join("")}</td>
       </tr>`,
@@ -859,22 +976,26 @@ $("#table-wrap").addEventListener("click", (ev) => {
   handleAction(btn.dataset.act, btn.dataset.scope, btn.dataset.g || "", btn.dataset.u || "");
 });
 
-async function handleAction(act, scope, g, u) {
+function handleAction(act, scope, g, u) {
   if (act === "members") return openMembers(g);
   if (act === "remark") return openRemark(g);
   if (act === "edit") return openQuotaModal(scope, g, u);
-  if (act === "reset") {
-    const ok = await confirmDialog("确定重置该实体当前窗口的用量？此操作不可撤销。");
-    if (!ok) return;
-    try {
-      await call("POST", "reset", { scope, group_id: g, user_id: u });
-      toast("已重置用量");
-      await loadDashboard();
-      if (state.membersGroupId) await reloadMembers();
-    } catch (e) {
-      toast(e.message, true);
-    }
+  if (act === "reset") return openResetModal(scope, g, u);
+  if (act === "grant") return openGrantModal(scope, g, u);
+}
+
+// 弹窗副标题用的实体描述，尽量带上已知的群名 / 昵称
+function entityLabel(scope, g, u) {
+  const groupRow = state.groups.find((r) => r.group_id === g);
+  const groupText = groupRow && groupRow.name ? `${groupRow.name}（${g}）` : `群 ${g}`;
+  if (scope === "group") return groupText;
+  if (scope === "private") {
+    const row = state.users.find((r) => r.user_id === u);
+    return row && row.name ? `私聊 · ${row.name}（${u}）` : `私聊 · 用户 ${u}`;
   }
+  const member = state.members.find((r) => r.user_id === u);
+  const who = member && member.name ? `${member.name}（${u}）` : `用户 ${u}`;
+  return `${groupText} · 成员 ${who}`;
 }
 
 // ---------------------------------------------------------------- 群成员弹窗
@@ -889,6 +1010,7 @@ async function reloadMembers() {
   try {
     const data = await call("GET", "members", { group_id: state.membersGroupId });
     state.members = data.members || [];
+    if (data.now) state.now = data.now;
     state.defaults.member = data.defaults || {};
     state.memberDefault = data.member_default_override || null;
     state.defaults.member_default = data.global_member_defaults || {};
@@ -911,7 +1033,8 @@ function renderMembersBody() {
     return;
   }
   body.innerHTML = `<table><thead><tr>
-      <th>成员</th><th>调用</th><th>Token</th><th>额度恢复</th><th>操作</th>
+      <th>成员</th><th>调用</th><th>Token</th><th>额度恢复</th>
+      <th>长窗口</th><th>到期</th><th>剩余重置</th><th>操作</th>
     </tr></thead><tbody>${state.members
       .map(
         (r) => `<tr>
@@ -919,8 +1042,12 @@ function renderMembersBody() {
         <td>${meter(r.calls, r.quota.call_limit)}</td>
         <td>${meter(r.tokens, r.quota.token_limit)}</td>
         <td>${resetCell(r.reset_in)}</td>
+        <td>${longPairCell(r.cycle, r.quota)}</td>
+        <td>${expireCell(r.cycle)}</td>
+        <td>${allowanceCell(r.cycle)}</td>
         <td>${[
           `<button type="button" class="mini-btn" data-mact="edit" data-u="${esc(r.user_id)}">配额</button>`,
+          `<button type="button" class="mini-btn" data-mact="grant" data-u="${esc(r.user_id)}" title="为该成员追加自助重置次数">发放</button>`,
           `<button type="button" class="mini-btn danger" data-mact="reset" data-u="${esc(r.user_id)}">重置</button>`,
         ].join("")}</td>
       </tr>`,
@@ -936,25 +1063,15 @@ function resetCell(resetIn) {
   return `<span title="窗口内最早一次用量离开窗口的剩余时间，届时开始恢复额度">${fmtDuration(secs)}后</span>`;
 }
 
-$("#members-body").addEventListener("click", async (ev) => {
+$("#members-body").addEventListener("click", (ev) => {
   const btn = ev.target.closest("button[data-mact]");
   if (!btn) return;
   const u = btn.dataset.u;
   const g = state.membersGroupId;
-  if (btn.dataset.mact === "edit") {
-    openQuotaModal("member", g, u);
-  } else if (btn.dataset.mact === "reset") {
-    const ok = await confirmDialog("确定重置该成员当前窗口的用量？");
-    if (!ok) return;
-    try {
-      await call("POST", "reset", { scope: "member", group_id: g, user_id: u });
-      toast("已重置该成员用量");
-      await reloadMembers();
-      await loadDashboard();
-    } catch (e) {
-      toast(e.message, true);
-    }
-  }
+  const act = btn.dataset.mact;
+  if (act === "edit") openQuotaModal("member", g, u);
+  else if (act === "reset") openResetModal("member", g, u);
+  else if (act === "grant") openGrantModal("member", g, u);
 });
 
 $("#members-default-btn").addEventListener("click", () => {
@@ -1001,6 +1118,105 @@ $("#remark-save").addEventListener("click", async () => {
   } catch (e) {
     $("#remark-status").textContent = e.message;
     $("#remark-status").className = "status err";
+  }
+});
+
+// ---------------------------------------------------------------- 重置用量弹窗
+
+// 重置的目标实体（scope / group_id / user_id），由 openResetModal 写入
+function openResetModal(scope, g, u) {
+  const m = $("#reset-modal");
+  m.dataset.scope = scope;
+  m.dataset.g = g || "";
+  m.dataset.u = u || "";
+  $("#reset-sub").textContent = entityLabel(scope, g, u);
+  const short = m.querySelector('input[name="reset-window"][value="short"]');
+  if (short) short.checked = true;
+  $("#reset-status").textContent = "";
+  $("#reset-status").className = "status";
+  m.classList.remove("hidden");
+}
+
+function closeResetModal() {
+  $("#reset-modal").classList.add("hidden");
+}
+$("#reset-cancel").addEventListener("click", closeResetModal);
+$("#reset-modal").addEventListener("click", (ev) => {
+  if (ev.target.id === "reset-modal") closeResetModal();
+});
+
+$("#reset-ok").addEventListener("click", async () => {
+  const m = $("#reset-modal");
+  const picked = m.querySelector('input[name="reset-window"]:checked');
+  const window_ = picked ? picked.value : "short";
+  try {
+    await call("POST", "reset", {
+      scope: m.dataset.scope,
+      group_id: m.dataset.g,
+      user_id: m.dataset.u,
+      window: window_,
+    });
+    closeResetModal();
+    toast(`已重置${windowLabel(window_)}用量`);
+    await afterQuotaChange();
+  } catch (e) {
+    $("#reset-status").textContent = e.message;
+    $("#reset-status").className = "status err";
+  }
+});
+
+// ---------------------------------------------------------------- 发放重置次数弹窗
+
+function openGrantModal(scope, g, u) {
+  const m = $("#grant-modal");
+  m.dataset.scope = scope;
+  m.dataset.g = g || "";
+  m.dataset.u = u || "";
+  $("#grant-sub").textContent = entityLabel(scope, g, u);
+  $("#grant-short").value = "0";
+  $("#grant-long").value = "0";
+  $("#grant-status").textContent = "";
+  $("#grant-status").className = "status";
+  m.classList.remove("hidden");
+}
+
+function closeGrantModal() {
+  $("#grant-modal").classList.add("hidden");
+}
+$("#grant-cancel").addEventListener("click", closeGrantModal);
+$("#grant-modal").addEventListener("click", (ev) => {
+  if (ev.target.id === "grant-modal") closeGrantModal();
+});
+
+$("#grant-ok").addEventListener("click", async () => {
+  const m = $("#grant-modal");
+  const setStatus = (msg) => {
+    $("#grant-status").textContent = msg;
+    $("#grant-status").className = "status err";
+  };
+  const short = Math.floor(Number($("#grant-short").value || 0));
+  const long = Math.floor(Number($("#grant-long").value || 0));
+  if (!Number.isFinite(short) || !Number.isFinite(long) || short < 0 || long < 0) {
+    setStatus("发放数量必须是不小于 0 的整数");
+    return;
+  }
+  if (short === 0 && long === 0) {
+    setStatus("短窗口与长窗口至少要发放 1 次");
+    return;
+  }
+  try {
+    await call("POST", "grant", {
+      scope: m.dataset.scope,
+      group_id: m.dataset.g,
+      user_id: m.dataset.u,
+      short,
+      long,
+    });
+    closeGrantModal();
+    toast("已发放");
+    await afterQuotaChange();
+  } catch (e) {
+    setStatus(e.message);
   }
 });
 
@@ -1082,6 +1298,25 @@ function openQuotaModal(scope, g, u) {
   fbCalls.placeholder = defaultHint(def.fallback_call_limit);
   fbTokens.value = ov?.fallback_token_limit ?? "";
   fbTokens.placeholder = defaultHint(def.fallback_token_limit);
+  // 长窗口
+  const longCalls = $("#m-long-calls");
+  const longTokens = $("#m-long-tokens");
+  const longDays = $("#m-long-days");
+  longCalls.value = ov?.long_calls ?? "";
+  longCalls.placeholder = defaultHint(def.long_calls);
+  longTokens.value = ov?.long_tokens ?? "";
+  longTokens.placeholder = defaultHint(def.long_tokens);
+  longDays.value = ov?.long_window_days ?? "";
+  longDays.placeholder = def.long_window_days != null ? `默认：${def.long_window_days}` : "留空用默认";
+  // 自助重置次数：群共享池由全体成员共用，不面向个人，故 group 作用域隐藏该分隔
+  const srBlock = $("#m-selfreset-block");
+  srBlock.classList.toggle("is-hidden", scope === "group");
+  const srShort = $("#m-sr-short");
+  const srLong = $("#m-sr-long");
+  srShort.value = ov?.self_reset_short ?? "";
+  srShort.placeholder = defaultHint(def.self_reset_short);
+  srLong.value = ov?.self_reset_long ?? "";
+  srLong.placeholder = defaultHint(def.self_reset_long);
   $("#m-enabled").checked = ov ? ov.enabled !== false : true;
   $("#modal-status").textContent = "";
   m.classList.remove("hidden");
@@ -1104,20 +1339,29 @@ $("#modal").addEventListener("click", (ev) => {
 $("#m-save").addEventListener("click", async () => {
   const m = $("#modal");
   const numOrNull = (v) => (v === "" ? null : Number(v));
+  const payload = {
+    scope: m.dataset.scope,
+    group_id: m.dataset.g,
+    user_id: m.dataset.u,
+    call_limit: numOrNull($("#m-calls").value),
+    token_limit: numOrNull($("#m-tokens").value),
+    window_hours: numOrNull($("#m-hours").value),
+    enabled: $("#m-enabled").checked,
+    // 空字符串 = 继承默认（后端按 null 处理）
+    fallback_provider_id: $("#m-fb-provider").value,
+    fallback_call_limit: numOrNull($("#m-fb-calls").value),
+    fallback_token_limit: numOrNull($("#m-fb-tokens").value),
+    long_calls: numOrNull($("#m-long-calls").value),
+    long_tokens: numOrNull($("#m-long-tokens").value),
+    long_window_days: numOrNull($("#m-long-days").value),
+  };
+  // 群共享池没有自助重置次数，对应字段不提交（后端只处理请求体里出现过的键）
+  if (m.dataset.scope !== "group") {
+    payload.self_reset_short = numOrNull($("#m-sr-short").value);
+    payload.self_reset_long = numOrNull($("#m-sr-long").value);
+  }
   try {
-    await call("POST", "override", {
-      scope: m.dataset.scope,
-      group_id: m.dataset.g,
-      user_id: m.dataset.u,
-      call_limit: numOrNull($("#m-calls").value),
-      token_limit: numOrNull($("#m-tokens").value),
-      window_hours: numOrNull($("#m-hours").value),
-      enabled: $("#m-enabled").checked,
-      // 空字符串 = 继承默认（后端按 null 处理）
-      fallback_provider_id: $("#m-fb-provider").value,
-      fallback_call_limit: numOrNull($("#m-fb-calls").value),
-      fallback_token_limit: numOrNull($("#m-fb-tokens").value),
-    });
+    await call("POST", "override", payload);
     closeQuotaModal();
     toast("配额已更新");
     await afterQuotaChange();
@@ -1129,6 +1373,8 @@ $("#m-save").addEventListener("click", async () => {
 
 $("#m-clear").addEventListener("click", async () => {
   const m = $("#modal");
+  // 清除覆盖不可撤销（该实体将整体回落到上一层默认），先二次确认
+  if (!(await confirmDialog("确定清除该实体的配额覆盖？清除后将回落到上一层默认。"))) return;
   try {
     await call("POST", "override/delete", {
       scope: m.dataset.scope,
@@ -1142,6 +1388,213 @@ $("#m-clear").addEventListener("click", async () => {
     $("#modal-status").textContent = e.message;
     $("#modal-status").className = "status err";
   }
+});
+
+// ---------------------------------------------------------------- 申请与重置页
+
+// 申请状态 → 徽标配色（作废与未知状态用中性色）
+const STATUS_TONE = { pending: "warn", approved: "ok", denied: "danger", void: "mute" };
+
+// 审批 / 发起人：中台操作的 id 固定为 dashboard，其余是管理员 QQ 号
+const actorText = (id) => (id === "dashboard" ? "中台" : String(id || "—"));
+
+async function loadRequestsTab() {
+  await Promise.all([loadRequestList(), loadResetLog()]);
+}
+
+let reqListSeq = 0; // 递增序号：快速切换「待审批 / 全部」时丢弃过期响应
+async function loadRequestList() {
+  const seq = ++reqListSeq;
+  try {
+    const data = await call("GET", "requests", { status: state.requests.status, limit: 100 });
+    if (seq !== reqListSeq) return; // 已有更新的请求在途/完成，本响应作废
+    state.requests.rows = data.requests || [];
+    if (data.now) state.now = data.now;
+    renderRequestList();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function loadResetLog() {
+  try {
+    const data = await call("GET", "reset_log", { limit: 100 });
+    state.requests.log = data.entries || [];
+    if (data.now) state.now = data.now;
+    renderResetLog();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// 申请 / 日志共用的实体列：主行为人名（群作用域为群名），副行为后端给的 entity_text
+function recordEntityCell(r) {
+  const who =
+    r.scope === "group"
+      ? r.group_name || `群 ${r.group_id}`
+      : r.user_name || `用户 ${r.user_id}`;
+  const inGroup =
+    r.scope === "member"
+      ? `<span class="remark-tag">${esc(r.group_remark || r.group_name || r.group_id)}</span>`
+      : "";
+  return `<div class="entity-info">
+    <div class="entity-name">${esc(who)}${inGroup}</div>
+    <div class="entity-id">${esc(r.entity_text || "")}</div>
+  </div>`;
+}
+
+// 理由 / 备注等自由文本：单行截断，完整内容放 title
+function clipCell(text) {
+  const s = String(text || "").trim();
+  if (!s) return `<span class="muted">—</span>`;
+  return `<span class="clip" title="${esc(s)}">${esc(s)}</span>`;
+}
+
+function renderRequestList() {
+  const wrap = $("#requests-body");
+  const rows = state.requests.rows;
+  if (!rows.length) {
+    wrap.innerHTML = `<div class="empty">${
+      state.requests.status === "pending" ? "没有待审批的申请" : "暂无重置申请"
+    }</div>`;
+    return;
+  }
+  wrap.innerHTML = `<table class="flex-2nd"><thead><tr>
+      <th>#</th><th>实体</th><th>窗口</th><th>数量</th><th>理由</th>
+      <th>提交时间</th><th>状态</th><th>操作</th>
+    </tr></thead><tbody>${rows.map(requestRow).join("")}</tbody></table>`;
+}
+
+function requestRow(r) {
+  const tone = STATUS_TONE[r.status] || "";
+  const amount = Number(r.amount) || 0;
+  const granted = Number(r.granted) || 0;
+  const amountText =
+    r.status === "approved"
+      ? `<span title="申请 ${amount} 次，实发 ${granted} 次">+${granted}</span>`
+      : `<span title="申请 ${amount} 次">+${amount}</span>`;
+  return `<tr>
+    <td class="id">#${esc(r.id)}</td>
+    <td>${recordEntityCell(r)}</td>
+    <td>${esc(r.window_label || windowLabel(r.window))}</td>
+    <td>${amountText}</td>
+    <td>${clipCell(r.reason)}</td>
+    <td title="${esc(fmtTimeFull(r.created_at))}">${esc(fmtTime(r.created_at))}</td>
+    <td><span class="badge ${tone}">${esc(r.status_label || r.status)}</span></td>
+    <td>${requestActionCell(r)}</td>
+  </tr>`;
+}
+
+function requestActionCell(r) {
+  if (r.status === "pending") {
+    return [
+      `<button type="button" class="mini-btn" data-ract="approve" data-id="${esc(r.id)}">批准</button>`,
+      `<button type="button" class="mini-btn danger" data-ract="deny" data-id="${esc(r.id)}">拒绝</button>`,
+    ].join("");
+  }
+  if (r.status === "void") {
+    return `<span class="muted" title="所属周期已结束，申请自动作废">周期已结束</span>`;
+  }
+  const note = r.decision_note ? `　备注：${r.decision_note}` : "";
+  const tip = `${actorText(r.decided_by)} 于 ${fmtTimeFull(r.decided_at)} 处理${note}`;
+  return `<span class="muted" title="${esc(tip)}">${esc(actorText(r.decided_by))} · ${esc(
+    fmtTime(r.decided_at),
+  )}</span>`;
+}
+
+// 申请列表事件委托：批准要输入实发数量，拒绝要输入理由（可留空）
+$("#requests-body").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button[data-ract]");
+  if (!btn) return;
+  const id = Number(btn.dataset.id);
+  const row = state.requests.rows.find((r) => Number(r.id) === id);
+  if (!row) return;
+  if (btn.dataset.ract === "approve") await approveRequest(row);
+  else await denyRequest(row);
+});
+
+async function approveRequest(row) {
+  const input = await promptDialog(
+    `批准申请 #${row.id}`,
+    `实际发放的${windowLabel(row.window)}重置次数（≥1）`,
+    String(Number(row.amount) || 1),
+    { type: "number", min: 1 },
+  );
+  if (input === null) return;
+  const amount = Math.floor(Number(String(input).trim()));
+  if (!Number.isFinite(amount) || amount < 1) {
+    toast("发放数量必须是不小于 1 的整数", true);
+    return;
+  }
+  try {
+    await call("POST", "request/approve", { id: row.id, amount });
+    toast("已批准");
+    await refreshAfterDecision();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function denyRequest(row) {
+  const note = await promptDialog(
+    `拒绝申请 #${row.id}`,
+    "拒绝理由（可留空，会展示给申请者）",
+    "",
+    { placeholder: "例如：本周期已发放过" },
+  );
+  if (note === null) return;
+  try {
+    await call("POST", "request/deny", { id: row.id, note: String(note).trim() });
+    toast("已拒绝");
+    await refreshAfterDecision();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// 审批后申请列表与重置日志都会变；主表的「申请中」徽标也要跟着更新
+async function refreshAfterDecision() {
+  await loadRequestsTab();
+  await loadTable();
+}
+
+function renderResetLog() {
+  const wrap = $("#resetlog-body");
+  const rows = state.requests.log;
+  if (!rows.length) {
+    wrap.innerHTML = `<div class="empty">暂无重置记录</div>`;
+    return;
+  }
+  wrap.innerHTML = `<table class="flex-2nd"><thead><tr>
+      <th>时间</th><th>实体</th><th>窗口</th><th>发起</th><th>消耗次数</th>
+    </tr></thead><tbody>${rows
+      .map(
+        (r) => `<tr>
+        <td title="${esc(fmtTimeFull(r.ts))}">${esc(fmtTime(r.ts))}</td>
+        <td>${recordEntityCell(r)}</td>
+        <td>${esc(r.window_label || windowLabel(r.window))}</td>
+        <td>${logActorCell(r)}</td>
+        <td>${
+          r.consumed
+            ? `<span title="消耗了该实体一次自助重置次数">1 次</span>`
+            : `<span class="muted" title="管理员 / 中台重置不消耗自助重置次数">—</span>`
+        }</td>
+      </tr>`,
+      )
+      .join("")}</tbody></table>`;
+}
+
+// 发起列：来源标签（本人 / 管理员 / 中台）+ 已知的发起人昵称或 id
+function logActorCell(r) {
+  const label = r.actor_label || r.actor || "—";
+  const who = r.actor_name || (r.actor_id ? String(r.actor_id) : "");
+  if (!who) return `<span>${esc(label)}</span>`;
+  return `<span title="${esc(r.actor_id || "")}">${esc(label)}（${esc(who)}）</span>`;
+}
+
+bindSeg("#req-status-seg", (d) => {
+  state.requests.status = d.status === "all" ? "all" : "pending";
+  loadRequestList();
 });
 
 // ---------------------------------------------------------------- 配置页
@@ -1244,6 +1697,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
     if (name === "config") loadConfig();
     // 历史页在切入时拉取/重绘；已存在的实例在隐藏期间可能错过窗口 resize，补一次
     else if (name === "history") { loadHistory(); requestAnimationFrame(resizeCharts); }
+    else if (name === "requests") loadRequestsTab();
     // 图表在隐藏面板里 init 会得到 0 宽，切回中台时重新 resize 以撑满容器
     else requestAnimationFrame(resizeCharts);
   });
@@ -1265,6 +1719,8 @@ $("#refresh").addEventListener("click", async () => {
     await loadConfig();
   } else if ($("#tab-history").classList.contains("active")) {
     await loadHistory();
+  } else if ($("#tab-requests").classList.contains("active")) {
+    await loadRequestsTab();
   } else {
     await loadDashboard();
   }

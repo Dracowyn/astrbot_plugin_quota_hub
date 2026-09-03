@@ -17,6 +17,7 @@
       <nav class="tabs">
         <button type="button" class="tab active" data-tab="dashboard">数据中台</button>
         <button type="button" class="tab" data-tab="history">历史统计</button>
+        <button type="button" class="tab" data-tab="requests">申请与重置</button>
         <button type="button" class="tab" data-tab="config">配置</button>
       </nav>
       <button type="button" id="refresh" class="ghost-btn" title="刷新">↻ 刷新</button>
@@ -119,6 +120,28 @@
         </div>
       </section>
 
+      <!-- ===================== 申请与重置 ===================== -->
+      <section id="tab-requests" class="tab-panel">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>重置申请</h2>
+            <div class="seg" id="req-status-seg">
+              <button type="button" class="seg-btn active" data-status="pending">待审批</button>
+              <button type="button" class="seg-btn" data-status="all">全部</button>
+            </div>
+          </div>
+          <div id="requests-body" class="table-wrap"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>重置日志</h2>
+            <span class="muted">最近 100 条重置记录（含指令、自助与中台操作）</span>
+          </div>
+          <div id="resetlog-body" class="table-wrap"></div>
+        </div>
+      </section>
+
       <!-- ===================== 配置 ===================== -->
       <section id="tab-config" class="tab-panel">
         <div class="panel">
@@ -146,6 +169,16 @@
         <label>时间窗口（小时）<small>(留空用全局默认)</small>
           <input id="m-hours" type="number" step="0.5" min="0" />
         </label>
+        <div class="divider">长窗口（按天锚定，到期整体归零）</div>
+        <label>长窗口调用上限 <small>(-1 不限，留空用默认)</small>
+          <input id="m-long-calls" type="number" />
+        </label>
+        <label>长窗口 Token 上限 <small>(-1 不限，留空用默认)</small>
+          <input id="m-long-tokens" type="number" />
+        </label>
+        <label>长窗口天数 <small>(留空用默认)</small>
+          <input id="m-long-days" type="number" step="0.5" min="0" />
+        </label>
         <div class="divider">超限回退（备用模型）</div>
         <label>备用模型 <small>(留空=继承默认)</small>
           <select id="m-fb-provider"></select>
@@ -156,6 +189,16 @@
         <label>备用·额外 Token <small>(留空用默认，0=Token 不回退)</small>
           <input id="m-fb-tokens" type="number" min="0" />
         </label>
+        <!-- 群共享池不面向个人，故 scope=group 时整块隐藏（见 app.js openQuotaModal） -->
+        <div id="m-selfreset-block">
+          <div class="divider">自助重置次数（每个周期开始时补满）</div>
+          <label>短窗口次数 <small>(留空用默认)</small>
+            <input id="m-sr-short" type="number" min="0" />
+          </label>
+          <label>长窗口次数 <small>(留空用默认)</small>
+            <input id="m-sr-long" type="number" min="0" />
+          </label>
+        </div>
         <label class="row"><input id="m-enabled" type="checkbox" checked /> 启用对该实体的限制</label>
         <div class="modal-actions">
           <button type="button" id="m-clear" class="danger-btn">清除覆盖</button>
@@ -197,6 +240,69 @@
           <button type="button" id="remark-save" class="primary-btn">保存</button>
         </div>
         <p id="remark-status" class="status"></p>
+      </div>
+    </div>
+
+    <!-- 重置用量弹窗：短 / 长窗口二选一 -->
+    <div id="reset-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>重置用量</h3>
+        <p id="reset-sub" class="muted"></p>
+        <label class="pick">
+          <input type="radio" name="reset-window" value="short" checked />
+          <span>
+            <b>短窗口</b>
+            <small>清空当前短窗口用量（写重置标记）</small>
+          </span>
+        </label>
+        <label class="pick">
+          <input type="radio" name="reset-window" value="long" />
+          <span>
+            <b>长窗口</b>
+            <small>结束当前周期（下次调用开新周期，重置次数不补满）</small>
+          </span>
+        </label>
+        <div class="modal-actions">
+          <span class="spacer"></span>
+          <button type="button" id="reset-cancel" class="ghost-btn">取消</button>
+          <button type="button" id="reset-ok" class="danger-btn">确定</button>
+        </div>
+        <p id="reset-status" class="status"></p>
+      </div>
+    </div>
+
+    <!-- 发放重置次数弹窗 -->
+    <div id="grant-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>发放重置次数</h3>
+        <p id="grant-sub" class="muted"></p>
+        <label>短窗口 +N <small>(0 表示不发放)</small>
+          <input id="grant-short" type="number" min="0" step="1" value="0" />
+        </label>
+        <label>长窗口 +N <small>(0 表示不发放)</small>
+          <input id="grant-long" type="number" min="0" step="1" value="0" />
+        </label>
+        <div class="modal-actions">
+          <span class="spacer"></span>
+          <button type="button" id="grant-cancel" class="ghost-btn">取消</button>
+          <button type="button" id="grant-ok" class="primary-btn">发放</button>
+        </div>
+        <p id="grant-status" class="status"></p>
+      </div>
+    </div>
+
+    <!-- 通用输入弹窗（沙箱禁用了原生 prompt，故自建） -->
+    <div id="prompt-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3 id="prompt-title">请输入</h3>
+        <label id="prompt-label-wrap" for="prompt-input"><span id="prompt-label">输入</span>
+          <input id="prompt-input" type="text" title="输入" />
+        </label>
+        <div class="modal-actions">
+          <span class="spacer"></span>
+          <button type="button" id="prompt-cancel" class="ghost-btn">取消</button>
+          <button type="button" id="prompt-ok" class="primary-btn">确定</button>
+        </div>
       </div>
     </div>
 

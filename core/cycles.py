@@ -8,8 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import Enum
 
-from core.models import VALID_WINDOWS, WINDOW_SHORT
-from core.windows import SECONDS_PER_DAY
+from .models import VALID_WINDOWS, WINDOW_SHORT
+from .windows import SECONDS_PER_DAY
 
 # 重置发起者类型
 ACTOR_SELF = "self"

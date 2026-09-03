@@ -9,7 +9,12 @@ import asyncio
 
 from core.cycles import ACTOR_ADMIN, ACTOR_SELF, CycleState, ResetLogEntry
 from core.models import SCOPE_GROUP, SCOPE_MEMBER, SCOPE_PRIVATE, ScopeKey
-from core.requests import REQUEST_APPROVED, REQUEST_DENIED, REQUEST_PENDING, ResetRequest
+from core.requests import (
+    REQUEST_APPROVED,
+    REQUEST_DENIED,
+    REQUEST_PENDING,
+    ResetRequest,
+)
 from core.storage import Storage
 
 
@@ -228,18 +233,18 @@ def test_list_reset_log_respects_limit(tmp_path):
 
 
 def _make_request(**overrides):
-    base = dict(
-        scope=SCOPE_MEMBER,
-        group_id="g1",
-        user_id="u1",
-        window="short",
-        amount=1,
-        reason="需要更多次数",
-        status=REQUEST_PENDING,
-        created_at=1000.0,
-        cycle_start=500.0,
-        requester_origin="aiocqhttp:GroupMessage:g1_u1",
-    )
+    base = {
+        "scope": SCOPE_MEMBER,
+        "group_id": "g1",
+        "user_id": "u1",
+        "window": "short",
+        "amount": 1,
+        "reason": "需要更多次数",
+        "status": REQUEST_PENDING,
+        "created_at": 1000.0,
+        "cycle_start": 500.0,
+        "requester_origin": "aiocqhttp:GroupMessage:g1_u1",
+    }
     base.update(overrides)
     return ResetRequest(**base)
 
