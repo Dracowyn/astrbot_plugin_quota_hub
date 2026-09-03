@@ -15,6 +15,7 @@ from typing import Any
 
 from .models import SCOPE_GROUP, SCOPE_MEMBER, SCOPE_PRIVATE, Override
 from .storage_history import HISTORY_SCHEMA, HistoryStorageMixin
+from .storage_state import STATE_SCHEMA, StateStorageMixin
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_events (
@@ -43,6 +44,11 @@ CREATE TABLE IF NOT EXISTS overrides (
     fallback_provider_id TEXT,
     fallback_call_limit INTEGER,
     fallback_token_limit INTEGER,
+    long_calls INTEGER,
+    long_tokens INTEGER,
+    long_window_days REAL,
+    self_reset_short INTEGER,
+    self_reset_long INTEGER,
     updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (scope, group_id, user_id)
 );
@@ -69,7 +75,7 @@ def _scope_predicate(scope: str, group_id: str, user_id: str) -> tuple[str, list
     raise ValueError(f"未知作用域: {scope}")
 
 
-class Storage(HistoryStorageMixin):
+class Storage(HistoryStorageMixin, StateStorageMixin):
     def __init__(self, db_path: str | Path) -> None:
         self._path = str(db_path)
         self._conn: sqlite3.Connection | None = None
@@ -88,6 +94,7 @@ class Storage(HistoryStorageMixin):
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(SCHEMA)
         conn.executescript(HISTORY_SCHEMA)
+        conn.executescript(STATE_SCHEMA)
         self._migrate(conn)
         conn.commit()
         self._conn = conn
@@ -102,6 +109,11 @@ class Storage(HistoryStorageMixin):
             ("fallback_provider_id", "TEXT"),
             ("fallback_call_limit", "INTEGER"),
             ("fallback_token_limit", "INTEGER"),
+            ("long_calls", "INTEGER"),
+            ("long_tokens", "INTEGER"),
+            ("long_window_days", "REAL"),
+            ("self_reset_short", "INTEGER"),
+            ("self_reset_long", "INTEGER"),
         ):
             if column not in existing:
                 conn.execute(f"ALTER TABLE overrides ADD COLUMN {column} {decl}")
@@ -188,6 +200,35 @@ class Storage(HistoryStorageMixin):
 
         return await self._run(op)
 
+    async def usage_since_markers(
+        self, items: Sequence[tuple[str, str, str, float]]
+    ) -> dict[tuple[str, str, str], tuple[int, int]]:
+        """批量版 ``query_usage``：一次事务内取多个实体各自起点之后的用量。
+
+        ``items`` 为 ``(scope, group_id, user_id, since_ts)`` 序列，返回以
+        ``(scope, group_id, user_id)`` 为键的 ``(calls, tokens)``。
+
+        中台列表页每行都可能要按重置标记重新取数，逐行 await 会退化成 N+1 次
+        「拿锁 + 切线程」往返；这里在同一次 ``_run`` 内循环 execute，锁与线程
+        切换各只发生一次。
+        """
+        if not items:
+            return {}
+
+        def op(conn: sqlite3.Connection) -> dict[tuple[str, str, str], tuple[int, int]]:
+            result: dict[tuple[str, str, str], tuple[int, int]] = {}
+            for scope, group_id, user_id, since in items:
+                where, params = _scope_predicate(scope, group_id, user_id)
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(calls), 0), COALESCE(SUM(tokens), 0)"
+                    f" FROM usage_events WHERE {where} AND ts >= ?",
+                    [*params, int(since)],
+                ).fetchone()
+                result[(scope, group_id, user_id)] = (int(row[0]), int(row[1]))
+            return result
+
+        return await self._run(op)
+
     async def load_recent(self, cutoff_ts: float) -> list[tuple[str, str, int, int]]:
         def op(conn: sqlite3.Connection) -> list[tuple[str, str, int, int]]:
             return [
@@ -224,8 +265,10 @@ class Storage(HistoryStorageMixin):
                 "INSERT INTO overrides"
                 " (scope, group_id, user_id, call_limit, token_limit, window_hours,"
                 "  enabled, fallback_provider_id, fallback_call_limit,"
-                "  fallback_token_limit, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%s','now'))"
+                "  fallback_token_limit, long_calls, long_tokens, long_window_days,"
+                "  self_reset_short, self_reset_long, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                "         strftime('%s','now'))"
                 " ON CONFLICT(scope, group_id, user_id) DO UPDATE SET"
                 "  call_limit=excluded.call_limit,"
                 "  token_limit=excluded.token_limit,"
@@ -234,6 +277,11 @@ class Storage(HistoryStorageMixin):
                 "  fallback_provider_id=excluded.fallback_provider_id,"
                 "  fallback_call_limit=excluded.fallback_call_limit,"
                 "  fallback_token_limit=excluded.fallback_token_limit,"
+                "  long_calls=excluded.long_calls,"
+                "  long_tokens=excluded.long_tokens,"
+                "  long_window_days=excluded.long_window_days,"
+                "  self_reset_short=excluded.self_reset_short,"
+                "  self_reset_long=excluded.self_reset_long,"
                 "  updated_at=excluded.updated_at",
                 [
                     ov.scope,
@@ -246,6 +294,11 @@ class Storage(HistoryStorageMixin):
                     ov.fallback_provider_id,
                     ov.fallback_call_limit,
                     ov.fallback_token_limit,
+                    ov.long_calls,
+                    ov.long_tokens,
+                    ov.long_window_days,
+                    ov.self_reset_short,
+                    ov.self_reset_long,
                 ],
             )
             conn.commit()
@@ -266,7 +319,9 @@ class Storage(HistoryStorageMixin):
     # 覆盖行的统一列序，供 get/list 复用。
     _OVERRIDE_COLUMNS = (
         "scope, group_id, user_id, call_limit, token_limit, window_hours, enabled,"
-        " fallback_provider_id, fallback_call_limit, fallback_token_limit"
+        " fallback_provider_id, fallback_call_limit, fallback_token_limit,"
+        " long_calls, long_tokens, long_window_days, self_reset_short,"
+        " self_reset_long"
     )
 
     @staticmethod
@@ -282,6 +337,11 @@ class Storage(HistoryStorageMixin):
             fallback_provider_id=row[7],
             fallback_call_limit=row[8],
             fallback_token_limit=row[9],
+            long_calls=row[10],
+            long_tokens=row[11],
+            long_window_days=row[12],
+            self_reset_short=row[13],
+            self_reset_long=row[14],
         )
 
     async def get_override(

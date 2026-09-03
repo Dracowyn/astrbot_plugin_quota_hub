@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from core import quota
 from core.models import Decision, Override, Quota
-
+from core.quota import ScopeUsage
 
 # --- resolve_quota -------------------------------------------------------
 
@@ -111,16 +111,16 @@ def test_format_block_message_unknown_variable_falls_back():
 
 def test_decide_scopes_all_clear():
     items = [
-        ("group", Quota(10, -1, 5), 2, 0, 1000.0),
-        ("member", Quota(5, -1, 5), 1, 0, 1000.0),
+        ScopeUsage("group", Quota(10, -1, 5), 2, 0, 1000.0),
+        ScopeUsage("member", Quota(5, -1, 5), 1, 0, 1000.0),
     ]
     assert quota.decide_scopes(items, 2000.0).blocked is False
 
 
 def test_decide_scopes_group_blocks_first():
     items = [
-        ("group", Quota(2, -1, 5), 2, 0, 1000.0),  # 群超限
-        ("member", Quota(5, -1, 5), 0, 0, None),
+        ScopeUsage("group", Quota(2, -1, 5), 2, 0, 1000.0),  # 群超限
+        ScopeUsage("member", Quota(5, -1, 5), 0, 0, None),
     ]
     d = quota.decide_scopes(items, 2000.0)
     assert d.blocked and d.scope == "group" and d.metric == "calls"
@@ -128,21 +128,21 @@ def test_decide_scopes_group_blocks_first():
 
 def test_decide_scopes_member_blocks_when_group_ok():
     items = [
-        ("group", Quota(100, -1, 5), 2, 0, 1000.0),  # 群未超
-        ("member", Quota(2, -1, 5), 2, 0, 1500.0),  # 成员超限
+        ScopeUsage("group", Quota(100, -1, 5), 2, 0, 1000.0),  # 群未超
+        ScopeUsage("member", Quota(2, -1, 5), 2, 0, 1500.0),  # 成员超限
     ]
     d = quota.decide_scopes(items, 2000.0)
     assert d.blocked and d.scope == "member" and d.metric == "calls"
 
 
 def test_decide_scopes_skips_disabled_scope():
-    items = [("group", Quota(0, 0, 5, enabled=False), 99, 99, 1000.0)]
+    items = [ScopeUsage("group", Quota(0, 0, 5, enabled=False), 99, 99, 1000.0)]
     assert quota.decide_scopes(items, 2000.0).blocked is False
 
 
 def test_decide_scopes_computes_reset_in():
     # oldest=1000, now=2000, 5h 窗口=18000 → reset_in = 18000-(2000-1000)=17000
-    items = [("group", Quota(1, -1, 5), 1, 0, 1000.0)]
+    items = [ScopeUsage("group", Quota(1, -1, 5), 1, 0, 1000.0)]
     d = quota.decide_scopes(items, 2000.0)
     assert d.blocked and d.reset_in == 17000.0
 
@@ -175,7 +175,7 @@ def test_hard_quota_adds_budget_and_keeps_unlimited():
 def test_decide_scopes_fallback_when_over_primary_within_hard():
     # call_limit=2，回退额度 +3 → 硬上限 5；用量=2，第 3 次落在回退区间
     q = Quota(2, -1, 5, fallback_provider_id="p2", fallback_call_limit=3)
-    d = quota.decide_scopes([("member", q, 2, 0, 1000.0)], 2000.0)
+    d = quota.decide_scopes([ScopeUsage("member", q, 2, 0, 1000.0)], 2000.0)
     assert d.blocked is False
     assert d.outcome == "fallback"
     assert d.fallback_provider_id == "p2"
@@ -184,7 +184,7 @@ def test_decide_scopes_fallback_when_over_primary_within_hard():
 
 def test_decide_scopes_block_when_over_hard_limit():
     q = Quota(2, -1, 5, fallback_provider_id="p2", fallback_call_limit=3)
-    d = quota.decide_scopes([("member", q, 5, 0, 1000.0)], 2000.0)  # 第 6 次 > 硬上限 5
+    d = quota.decide_scopes([ScopeUsage("member", q, 5, 0, 1000.0)], 2000.0)  # 第 6 次 > 硬上限 5
     assert d.blocked is True and d.outcome == "block"
     assert d.metric == "calls" and d.limit == 5  # 硬上限
 
@@ -192,7 +192,7 @@ def test_decide_scopes_block_when_over_hard_limit():
 def test_decide_scopes_block_when_over_primary_without_provider():
     # 配了额度但无备用供应商 → 不能回退 → 超常规上限即拦截
     q = Quota(2, -1, 5, fallback_provider_id="", fallback_call_limit=3)
-    d = quota.decide_scopes([("member", q, 2, 0, 1000.0)], 2000.0)
+    d = quota.decide_scopes([ScopeUsage("member", q, 2, 0, 1000.0)], 2000.0)
     assert d.blocked is True and d.outcome == "block"
 
 
@@ -200,14 +200,14 @@ def test_decide_scopes_block_takes_priority_over_fallback():
     # 群在回退区间，但成员已超硬上限（额度 0）→ 整体拦截
     grp = Quota(2, -1, 5, fallback_provider_id="p", fallback_call_limit=5)
     mem = Quota(1, -1, 5, fallback_provider_id="p", fallback_call_limit=0)
-    items = [("group", grp, 3, 0, 1000.0), ("member", mem, 1, 0, 1000.0)]
+    items = [ScopeUsage("group", grp, 3, 0, 1000.0), ScopeUsage("member", mem, 1, 0, 1000.0)]
     d = quota.decide_scopes(items, 2000.0)
     assert d.blocked is True and d.outcome == "block" and d.scope == "member"
 
 
 def test_decide_scopes_token_fallback_zone():
     q = Quota(-1, 100, 5, fallback_provider_id="p", fallback_token_limit=50)  # 硬上限 150
-    d = quota.decide_scopes([("group", q, 0, 120, 1000.0)], 2000.0)
+    d = quota.decide_scopes([ScopeUsage("group", q, 0, 120, 1000.0)], 2000.0)
     assert d.outcome == "fallback" and d.metric == "tokens" and d.limit == 100
 
 

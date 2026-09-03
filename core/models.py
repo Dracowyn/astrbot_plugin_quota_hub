@@ -28,6 +28,15 @@ OVERRIDE_SCOPES = (*VALID_SCOPES, SCOPE_MEMBER_DEFAULT, SCOPE_USER_DEFAULT)
 
 UNLIMITED = -1
 
+# 两种窗口：短窗口（小时级滑动）与长窗口（天级锚定）。
+WINDOW_SHORT = "short"
+WINDOW_LONG = "long"
+VALID_WINDOWS = (WINDOW_SHORT, WINDOW_LONG)
+WINDOW_LABELS = {WINDOW_SHORT: "短窗口", WINDOW_LONG: "长窗口"}
+DEFAULT_LONG_WINDOW_DAYS = 7.0
+DEFAULT_SELF_RESET_SHORT = 1
+DEFAULT_SELF_RESET_LONG = 0
+
 SCOPE_LABELS = {
     SCOPE_PRIVATE: "个人",
     SCOPE_GROUP: "本群",
@@ -70,6 +79,13 @@ class Quota:
     fallback_provider_id: str = ""
     fallback_call_limit: int = 0
     fallback_token_limit: int = 0
+    # 长窗口（天级锚定）：耗尽即拦截，不参与回退。
+    long_calls: int = UNLIMITED
+    long_tokens: int = UNLIMITED
+    long_window_days: float = DEFAULT_LONG_WINDOW_DAYS
+    # 每个周期可自助重置的次数（短 / 长分别计）。
+    self_reset_short: int = DEFAULT_SELF_RESET_SHORT
+    self_reset_long: int = DEFAULT_SELF_RESET_LONG
 
 
 @dataclass(frozen=True)
@@ -86,6 +102,11 @@ class Override:
     fallback_provider_id: str | None = None
     fallback_call_limit: int | None = None
     fallback_token_limit: int | None = None
+    long_calls: int | None = None
+    long_tokens: int | None = None
+    long_window_days: float | None = None
+    self_reset_short: int | None = None
+    self_reset_long: int | None = None
 
     @property
     def key(self) -> ScopeKey:
@@ -104,6 +125,8 @@ class Decision:
 
     ``blocked`` 与 ``outcome == OUTCOME_BLOCK`` 等价（保留 ``blocked`` 以兼容旧用法）。
     ``outcome == OUTCOME_FALLBACK`` 时 ``fallback_provider_id`` 给出应切换到的备用供应商。
+    ``window`` 标明触发的是短窗口还是长窗口；长窗口时 ``reset_in`` 为距到期的秒数，
+    ``window_days`` 为该长窗口的天数。
     """
 
     blocked: bool
@@ -115,6 +138,8 @@ class Decision:
     reset_in: float = 0.0
     outcome: str = OUTCOME_NORMAL
     fallback_provider_id: str = ""
+    window: str = WINDOW_SHORT
+    window_days: float = 0.0
 
 
 def normalize_id(value: object) -> str:

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from quart import request
@@ -14,6 +15,7 @@ from quart import request
 from astrbot.api import logger
 
 try:  # 部署时作为 data.plugins.<name>.api.routes 加载
+    from ..core.cycles import ACTOR_DASHBOARD
     from ..core.models import (
         OVERRIDE_SCOPES,
         SCOPE_GROUP,
@@ -22,13 +24,17 @@ try:  # 部署时作为 data.plugins.<name>.api.routes 加载
         SCOPE_PRIVATE,
         SCOPE_USER_DEFAULT,
         VALID_SCOPES,
+        VALID_WINDOWS,
+        WINDOW_SHORT,
         Override,
         Quota,
         ScopeKey,
         normalize_id,
     )
+    from ..core.quota import merge_fields
     from ..core.windows import SECONDS_PER_DAY, reset_in_seconds
 except ImportError:  # 插件根目录在 sys.path 时的兜底
+    from core.cycles import ACTOR_DASHBOARD
     from core.models import (
         OVERRIDE_SCOPES,
         SCOPE_GROUP,
@@ -37,11 +43,14 @@ except ImportError:  # 插件根目录在 sys.path 时的兜底
         SCOPE_PRIVATE,
         SCOPE_USER_DEFAULT,
         VALID_SCOPES,
+        VALID_WINDOWS,
+        WINDOW_SHORT,
         Override,
         Quota,
         ScopeKey,
         normalize_id,
     )
+    from core.quota import merge_fields
     from core.windows import SECONDS_PER_DAY, reset_in_seconds
 
 # AstrBot 标准响应信封：{status, message, data}。Dashboard bridge 在 status==ok 时把
@@ -87,6 +96,11 @@ def _serialize_quota(q: Quota) -> dict:
         "fallback_provider_id": q.fallback_provider_id,
         "fallback_call_limit": q.fallback_call_limit,
         "fallback_token_limit": q.fallback_token_limit,
+        "long_calls": q.long_calls,
+        "long_tokens": q.long_tokens,
+        "long_window_days": q.long_window_days,
+        "self_reset_short": q.self_reset_short,
+        "self_reset_long": q.self_reset_long,
     }
 
 
@@ -102,6 +116,11 @@ def _serialize_override(ov: Override) -> dict:
         "fallback_provider_id": ov.fallback_provider_id,
         "fallback_call_limit": ov.fallback_call_limit,
         "fallback_token_limit": ov.fallback_token_limit,
+        "long_calls": ov.long_calls,
+        "long_tokens": ov.long_tokens,
+        "long_window_days": ov.long_window_days,
+        "self_reset_short": ov.self_reset_short,
+        "self_reset_long": ov.self_reset_long,
     }
 
 
@@ -141,6 +160,61 @@ class QuotaApiMixin:
             )
 
     # --- 中台读取 -------------------------------------------------------
+
+    def _markers_after(
+        self, keys: Iterable[ScopeKey], cutoff: float
+    ) -> dict[ScopeKey, float]:
+        """筛出重置标记晚于窗口起点的实体及其标记时刻（其余无需重新取数）。"""
+        marked: dict[ScopeKey, float] = {}
+        for key in keys:
+            marker = self.service.state_of(key).short_marker
+            if marker > cutoff:
+                marked[key] = marker
+        return marked
+
+    async def _usage_since_markers(
+        self, keys: Iterable[ScopeKey], cutoff: float
+    ) -> dict[ScopeKey, tuple[int, int]]:
+        """有标记的实体改按「标记之后」的口径取数，一次批量查询完成。
+
+        SQL 的 SUM 只按窗口截止过滤，而限流判定只统计重置标记之后的用量
+        （见 docs/adr/0001）；两者不一致会让中台显示的用量高于实际生效值。
+        列表页每行单独 await 会退化成 N+1 次查询，故一次取齐。
+        """
+        marked = self._markers_after(keys, cutoff)
+        if not marked:
+            return {}
+        rows = await self.storage.usage_since_markers(
+            [(k.scope, k.group_id, k.user_id, ts) for k, ts in marked.items()]
+        )
+        return {key: rows[(key.scope, key.group_id, key.user_id)] for key in marked}
+
+    async def _marked_deltas(
+        self, keys: Iterable[ScopeKey], cutoff: float
+    ) -> dict[ScopeKey, tuple[int, int]]:
+        """有标记的实体在「窗口起点 ~ 标记」之间的用量，供跨作用域合计扣减。
+
+        合计（如「按人」表）不能直接用单实体标记后口径替换（会把其它作用域的
+        用量一并丢掉），只减去该实体被标记切走的这一段。两次批量查询即可，
+        不随行数增长。
+        """
+        marked = self._markers_after(keys, cutoff)
+        if not marked:
+            return {}
+        before = await self.storage.usage_since_markers(
+            [(k.scope, k.group_id, k.user_id, cutoff) for k in marked]
+        )
+        after = await self.storage.usage_since_markers(
+            [(k.scope, k.group_id, k.user_id, ts) for k, ts in marked.items()]
+        )
+        deltas: dict[ScopeKey, tuple[int, int]] = {}
+        for key in marked:
+            ident = (key.scope, key.group_id, key.user_id)
+            deltas[key] = (
+                before[ident][0] - after[ident][0],
+                before[ident][1] - after[ident][1],
+            )
+        return deltas
 
     async def api_overview(self) -> dict:
         try:
@@ -251,9 +325,14 @@ class QuotaApiMixin:
                     and key.group_id not in totals
                 ):
                     totals[key.group_id] = (0, 0)
+            # 先一次性取齐「被重置标记切过」的实体用量，避免逐行查库（N+1）
+            since_marker = await self._usage_since_markers(
+                [ScopeKey(SCOPE_GROUP, gid, "") for gid in totals], cutoff
+            )
             rows = []
             for gid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_GROUP, gid, "")
+                calls, tokens = since_marker.get(key, (calls, tokens))
                 ov = self._overrides.get(key)
                 rows.append(
                     {
@@ -293,9 +372,16 @@ class QuotaApiMixin:
                     and key.user_id not in totals
                 ):
                     totals[key.user_id] = (0, 0)
+            # 「按人」是私聊 + 所有群的合计，只扣私聊实体标记前的那一段；批量取齐
+            deltas = await self._marked_deltas(
+                [ScopeKey(SCOPE_PRIVATE, "", uid) for uid in totals], cutoff
+            )
             rows = []
             for uid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_PRIVATE, "", uid)
+                drop_calls, drop_tokens = deltas.get(key, (0, 0))
+                calls = max(0, calls - drop_calls)
+                tokens = max(0, tokens - drop_tokens)
                 ov = self._overrides.get(key)
                 ud = self._overrides.get(ScopeKey(SCOPE_USER_DEFAULT, "", uid))
                 rows.append(
@@ -351,9 +437,13 @@ class QuotaApiMixin:
                     totals[key.user_id] = (0, 0)
             # 经协议拉取群成员名片/昵称（TTL 缓存），优先于消息捕获的昵称
             member_names = await self._fetch_member_names(group_id)
+            since_marker = await self._usage_since_markers(
+                [ScopeKey(SCOPE_MEMBER, group_id, uid) for uid in totals], cutoff
+            )
             rows = []
             for uid, (calls, tokens) in totals.items():
                 key = ScopeKey(SCOPE_MEMBER, group_id, uid)
+                calls, tokens = since_marker.get(key, (calls, tokens))
                 ov = self._overrides.get(key)
                 quota = self._resolve_quota(key)
                 # 重置时间取内存聚合器（限流真值）中最早一条用量离开窗口的剩余秒数，
@@ -431,35 +521,66 @@ class QuotaApiMixin:
             group_id = ""
         if scope in (SCOPE_GROUP, SCOPE_MEMBER_DEFAULT):
             user_id = ""
-        window_hours = _opt_float(data.get("window_hours"))
-        if window_hours is not None and window_hours <= 0:
-            return _err("window_hours 必须大于 0")
-        fb_provider = _opt_str(data.get("fallback_provider_id"))
-        if fb_provider and not self._fallback_provider_exists(fb_provider):
-            return _err(f"未找到备用模型供应商：{fb_provider}")
-        fb_calls = _opt_int(data.get("fallback_call_limit"))
-        fb_tokens = _opt_int(data.get("fallback_token_limit"))
-        if (fb_calls is not None and fb_calls < 0) or (
-            fb_tokens is not None and fb_tokens < 0
-        ):
-            return _err("备用模型额外额度不能为负")
-        ov = Override(
-            scope=scope,
-            group_id=group_id,
-            user_id=user_id,
-            call_limit=_opt_int(data.get("call_limit")),
-            token_limit=_opt_int(data.get("token_limit")),
-            window_hours=window_hours,
-            enabled=bool(data.get("enabled", True)),
-            fallback_provider_id=fb_provider,
-            fallback_call_limit=fb_calls,
-            fallback_token_limit=fb_tokens,
-        )
         try:
-            await self._set_override(ov)
+            parsed = self._parse_override_fields(data)
+        except ValueError as exc:
+            return _err(str(exc))
+        # 只用请求体里**出现过**的键：中台的配额弹窗与长窗口 / 重置次数是两套表单，
+        # 整行覆盖会把对方的字段清成「回落默认」。
+        ov = Override(scope=scope, group_id=group_id, user_id=user_id, **parsed)
+        merged = merge_fields(self._overrides.get(ov.key), ov, list(parsed))
+        try:
+            await self._set_override(merged)
         except Exception as exc:  # noqa: BLE001
             return _fail("保存覆盖失败", exc)
-        return _ok(_serialize_override(ov))
+        return _ok(_serialize_override(merged))
+
+    def _parse_override_fields(self, data: dict) -> dict[str, Any]:
+        """把请求体里出现的覆盖字段解析成 ``Override`` 关键字参数（缺席的键不出现）。
+
+        非法值抛 ``ValueError``，由调用方转成错误信封。
+        """
+        parsed: dict[str, Any] = {}
+        if "enabled" in data:
+            parsed["enabled"] = bool(data.get("enabled"))
+        if "call_limit" in data:
+            parsed["call_limit"] = _opt_int(data.get("call_limit"))
+        if "token_limit" in data:
+            parsed["token_limit"] = _opt_int(data.get("token_limit"))
+        if "window_hours" in data:
+            window_hours = _opt_float(data.get("window_hours"))
+            if window_hours is not None and window_hours <= 0:
+                raise ValueError("window_hours 必须大于 0")
+            parsed["window_hours"] = window_hours
+        if "fallback_provider_id" in data:
+            provider = _opt_str(data.get("fallback_provider_id"))
+            if provider and not self._fallback_provider_exists(provider):
+                raise ValueError(f"未找到备用模型供应商：{provider}")
+            parsed["fallback_provider_id"] = provider
+        for key in ("fallback_call_limit", "fallback_token_limit"):
+            if key in data:
+                value = _opt_int(data.get(key))
+                if value is not None and value < 0:
+                    raise ValueError("备用模型额外额度不能为负")
+                parsed[key] = value
+        for key in ("long_calls", "long_tokens"):
+            if key in data:
+                value = _opt_int(data.get(key))
+                if value is not None and value < -1:
+                    raise ValueError("长窗口上限需大于等于 -1（-1 表示不限）")
+                parsed[key] = value
+        if "long_window_days" in data:
+            days = _opt_float(data.get("long_window_days"))
+            if days is not None and days <= 0:
+                raise ValueError("long_window_days 必须大于 0")
+            parsed["long_window_days"] = days
+        for key in ("self_reset_short", "self_reset_long"):
+            if key in data:
+                value = _opt_int(data.get(key))
+                if value is not None and value < 0:
+                    raise ValueError("自助重置次数不能为负")
+                parsed[key] = value
+        return parsed
 
     async def api_delete_override(self) -> dict:
         data = await request.get_json(silent=True)
@@ -486,11 +607,16 @@ class QuotaApiMixin:
             return _err("无效 scope")
         group_id = normalize_id(data.get("group_id"))
         user_id = normalize_id(data.get("user_id"))
+        window = str(data.get("window") or WINDOW_SHORT).strip().lower()
+        if window not in VALID_WINDOWS:
+            return _err("window 必须是 short 或 long")
         try:
-            await self._reset_entity(scope, group_id, user_id)
+            # 中台重置与管理员指令同一机制：只记标记 / 关周期，不删用量事件，
+            # 也不消耗自助重置次数（见 docs/adr/0001）。
+            await self._reset_entity(scope, group_id, user_id, window, ACTOR_DASHBOARD)
         except Exception as exc:  # noqa: BLE001
             return _fail("重置失败", exc)
-        return _ok({"reset": True})
+        return _ok({"reset": True, "window": window})
 
     async def api_set_remark(self) -> dict:
         data = await request.get_json(silent=True)

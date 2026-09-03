@@ -23,7 +23,12 @@ def reset_in_seconds(oldest_ts: float | None, now: float, window_hours: float) -
 
 
 def format_duration(seconds: float) -> str:
-    """把秒数格式化为中文可读时长，如 ``2小时15分钟``。"""
+    """把秒数格式化为中文可读时长，如 ``2小时15分钟`` / ``7天``。
+
+    单位随量级递减，只保留最大的两级：秒 → 分钟 → 小时(分钟) → 天(小时)。
+    长窗口以天计，``168小时`` 这样的读数对用户没有意义，故 ≥24 小时改用「天」，
+    并舍去分钟（天级精度下分钟无意义）。
+    """
     total = int(max(0, round(seconds)))
     if total < 60:
         return f"{total}秒"
@@ -31,6 +36,7 @@ def format_duration(seconds: float) -> str:
     if minutes < 60:
         return f"{minutes}分钟"
     hours, minutes = divmod(minutes, 60)
-    if minutes:
-        return f"{hours}小时{minutes}分钟"
-    return f"{hours}小时"
+    if hours < 24:
+        return f"{hours}小时{minutes}分钟" if minutes else f"{hours}小时"
+    days, hours = divmod(hours, 24)
+    return f"{days}天{hours}小时" if hours else f"{days}天"

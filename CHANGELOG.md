@@ -7,6 +7,75 @@
 
 ## [未发布]
 
+## [0.4.0] - 2026-09-03
+
+### 新增
+
+- **长窗口（天级锚定配额）**：在原有小时级滚动「短窗口」之外，新增以天计的
+  「长窗口」（`long_window_days`，全局默认 7 天）。实体第一次放行调用时开窗
+  （即便长窗口配额为 `-1` 不限，周期也会开启，否则重置次数永远补不满），满
+  N 天整体到期归零，每个实体的开窗时刻各不相同；判定顺序为**先长窗口后短
+  窗口**，同一窗口内群共享池先于成员，长窗口耗尽**永远拦截**、不参与回退。
+  新增配置项 `default_{private,group,member}_long_{calls,tokens}`（默认
+  `-1` 不限）；`/quota setlong user|group|member|members|userdef <...>
+  <次数> <Token> [天数]` 只写长窗口字段。
+- **自助重置**：新增配置项 `allow_self_reset`（默认关闭）。开启后用户可用
+  `/quota reset me [long]` 重置自己短 / 长窗口的用量，每次消耗一次「重置
+  次数」；次数按实体、按短 / 长窗口分别计（`self_reset_short_count` /
+  `self_reset_long_count`，可逐实体覆盖），仅在长窗口**自然到期**时补满到
+  配置值——由重置结束的周期再开窗不补满。群共享池不能自助重置，只能由
+  管理员重置。`/quota setreset user|member|members|userdef <...> <短窗次
+  数> <长窗次数>` 只写重置次数字段。
+- **追加重置次数的申请流程**：新增配置项 `allow_reset_request`（默认关闭）、
+  `request_max_count`（单次最多申请数量，默认 3）、`request_notify_sessions`
+  （审批通知会话列表）。用户 `/quota request short|long [数量=1] [理由]`
+  发起申请（需要该实体当前有进行中的长窗口周期，同一实体同时只能有一条
+  待审批申请），推送到 `request_notify_sessions` 后由管理员
+  `/quota requests` 查看、`/quota approve <id> [数量]` / `/quota deny <id>
+  [理由]` 审批；批准即发放到当前周期，主动通知申请者，推送失败（如
+  `qq_official` 平台不支持主动推送）则在申请者下次 `/quota me` 时展示一次。
+  新增 `/quota grant user|member <...> <短窗次数> <长窗次数>`（管理员直接
+  发放，不经过申请）与 `/quota session`（打印当前会话标识，用于填入
+  `request_notify_sessions`）。
+- **`/quota me` 支持普通用户查询**：新增配置项 `allow_user_query`（默认开启，
+  管理员不受限）与拒绝提示文案 `query_denied_message`。输出改为每个作用域
+  两行（短窗口一行含「约 X 后开始恢复」、长窗口一行含到期时间或「当前无进
+  行中的周期」），末尾一行显示剩余自助重置次数、待审批申请与尚未送达的
+  审批结果。
+
+### 变更
+
+- **重置改为写标记 / 关闭周期，不再删除用量事件**：`/quota reset`（指令与
+  中台）此前直接删除 `usage_events` 行，会污染尚未固化的历史统计、且允许
+  通过反复重置刷空群共享池；现改为短窗口写入「重置标记」时间戳（该窗口只
+  统计标记之后的用量）、长窗口结束当前周期，事件本身永不删除。管理员重置
+  与自助重置走同一机制（管理员不消耗次数）。**`/quota reset member` 不再
+  连带扣减群共享池用量**——这是本版本刻意的行为变更，历史统计完全不受
+  影响。详见 [ADR 0001](./docs/adr/0001-reset-marker-instead-of-deleting-events.md)。
+  README「统计口径说明」与「管理员指令」相应描述已更新。
+- **拦截 / 回退提示模板新增变量**：`{window_label}`（如「短窗口(5小时)」/
+  「长窗口(7天)」）与 `{window_days}`；`block_message` 默认文案改为
+  `⚠️ 已达使用上限（{scope_label} {window_label} {metric_label}：
+  {used}/{limit}），约 {reset_in} 后恢复。如需提升请联系管理员。`。时长
+  展示 ≥24 小时时改用「N天M小时」而非「N小时」，避免长窗口读数无意义。
+- **数据中台 API**：`override` 接口的覆盖保存改为只更新请求体中出现的字段，
+  避免清空未提交的长窗口 / 重置次数等字段；`reset` 接口新增 `window`
+  参数（`short` / `long`）；按群 / 按人用量按「标记后口径」展示当前窗口
+  用量，「按人」合计只扣减私聊实体标记前的那一段用量。逐实体编辑长窗口 /
+  重置次数与「申请与重置」管理页面留待下一阶段前端工作，本版本仅指令与
+  API 支持。
+- **明细清理护栏扩展到长窗口**：`retention_days` 小于当前最长的长窗口天数
+  时，清理以长窗口天数为准（长窗口用量从明细重算，见
+  [ADR 0002](./docs/adr/0002-anchored-long-window-rebuilt-from-events.md)）。
+
+### 数据库
+
+- 新增 `entity_state`（每实体的周期状态：长窗口开窗时刻、短窗口重置标记、
+  剩余自助重置次数）、`reset_log`（重置日志）、`reset_requests`（重置次数
+  申请）三张表；`overrides` 表新增 `long_calls` / `long_tokens` /
+  `long_window_days` / `self_reset_short` / `self_reset_long` 五列。旧库
+  初始化时自动建表 / `ALTER TABLE` 补列，无需手动迁移。
+
 ## [0.3.0] - 2026-07-19
 
 ### 新增
@@ -129,7 +198,8 @@
 
 - 内置 `.gitignore` 排除运行时 `data/`（含 SQLite 数据库与主框架配置）、`*.db`、缓存等，避免敏感数据误入版本库。
 
-[未发布]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.3.0...HEAD
+[未发布]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/releases/tag/v0.1.0

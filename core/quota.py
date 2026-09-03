@@ -1,8 +1,14 @@
-"""配额解析（覆盖优先）、拦截判定与拦截文案格式化。"""
+"""配额解析（覆盖优先）、拦截判定与拦截文案格式化。
+
+判定顺序（见 CONTEXT.md 与 docs/adr/0002）：
+先长窗口后短窗口，同一窗口内按传入顺序（群共享池先于成员），只报告第一个违规。
+长窗口是预算上限，耗尽即拦截，不参与回退到备用模型。
+"""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
 from .models import (
     METRIC_LABELS,
@@ -10,65 +16,81 @@ from .models import (
     OUTCOME_FALLBACK,
     OUTCOME_NORMAL,
     SCOPE_LABELS,
+    WINDOW_LABELS,
+    WINDOW_LONG,
+    WINDOW_SHORT,
     Decision,
     Override,
     Quota,
 )
 from .windows import format_duration, reset_in_seconds
 
-# decide_scopes 的输入项：(scope, quota, used_calls, used_tokens, oldest_ts)
-ScopeUsage = tuple[str, Quota, int, int, "float | None"]
+# 覆盖层里「``None`` 表示回落上一层」的字段；``enabled`` 不在其列（它总是显式生效）。
+OVERRIDABLE_FIELDS = (
+    "call_limit",
+    "token_limit",
+    "window_hours",
+    "fallback_provider_id",
+    "fallback_call_limit",
+    "fallback_token_limit",
+    "long_calls",
+    "long_tokens",
+    "long_window_days",
+    "self_reset_short",
+    "self_reset_long",
+)
+
+
+@dataclass(frozen=True)
+class ScopeUsage:
+    """``decide_scopes`` 的单个作用域输入：配额 + 短窗口用量 + 长窗口用量。
+
+    ``oldest`` 为短窗口内最早一条用量的时间戳（无用量为 ``None``）；
+    ``long_end`` 为当前长窗口周期的到期时刻（无进行中的周期为 ``None``）。
+    """
+
+    scope: str
+    quota: Quota
+    calls: int
+    tokens: int
+    oldest: float | None
+    long_calls: int = 0
+    long_tokens: int = 0
+    long_end: float | None = None
 
 
 def resolve_quota(defaults: Quota, override: Override | None) -> Quota:
-    """把单实体覆盖合并到默认配额之上，逐字段生效。"""
+    """把单实体覆盖合并到默认配额之上，逐字段生效（``None`` 字段回落默认）。"""
     if override is None:
         return defaults
-    return Quota(
-        call_limit=defaults.call_limit
-        if override.call_limit is None
-        else override.call_limit,
-        token_limit=defaults.token_limit
-        if override.token_limit is None
-        else override.token_limit,
-        window_hours=defaults.window_hours
-        if override.window_hours is None
-        else override.window_hours,
-        enabled=override.enabled,
-        fallback_provider_id=defaults.fallback_provider_id
-        if override.fallback_provider_id is None
-        else override.fallback_provider_id,
-        fallback_call_limit=defaults.fallback_call_limit
-        if override.fallback_call_limit is None
-        else override.fallback_call_limit,
-        fallback_token_limit=defaults.fallback_token_limit
-        if override.fallback_token_limit is None
-        else override.fallback_token_limit,
-    )
+    changes = {
+        name: value
+        for name in OVERRIDABLE_FIELDS
+        if (value := getattr(override, name)) is not None
+    }
+    return replace(defaults, enabled=override.enabled, **changes)
 
 
-def merge_override(existing: Override | None, new: Override) -> Override:
-    """把指令显式给出的字段并入既有覆盖，未给出的字段保留原值。
+def merge_fields(
+    existing: Override | None, new: Override, fields: Sequence[str]
+) -> Override:
+    """以 ``existing`` 为底，只把 ``fields`` 列出的字段从 ``new`` 复制过去。
 
-    ``/quota set`` 只显式提供次数 / Token /（可选）窗口；覆盖表是整行 upsert，
-    直接写入会把中台配置的回退字段与停用状态清成默认，故写入前须合并。
+    覆盖表是整行 upsert：指令 / 中台只提供自己那几个字段，直接写入会把其余字段
+    （回退配置、长窗口、重置次数、停用状态）清成默认，故写入前须逐字段合并。
+    ``existing`` 为 ``None`` 时以 ``new`` 为底，此时结果就是 ``new`` 本身。
     """
     if existing is None:
         return new
-    return Override(
-        scope=new.scope,
-        group_id=new.group_id,
-        user_id=new.user_id,
-        call_limit=new.call_limit,
-        token_limit=new.token_limit,
-        window_hours=new.window_hours
-        if new.window_hours is not None
-        else existing.window_hours,
-        enabled=existing.enabled,
-        fallback_provider_id=existing.fallback_provider_id,
-        fallback_call_limit=existing.fallback_call_limit,
-        fallback_token_limit=existing.fallback_token_limit,
-    )
+    return replace(existing, **{name: getattr(new, name) for name in fields})
+
+
+def merge_override(existing: Override | None, new: Override) -> Override:
+    """``/quota set`` 的合并：次数 / Token 始终以 new 为准，窗口仅在显式给出时覆盖。"""
+    fields = ["call_limit", "token_limit"]
+    if new.window_hours is not None:
+        fields.append("window_hours")
+    return merge_fields(existing, new, fields)
 
 
 def _add_budget(limit: int, budget: int) -> int:
@@ -80,18 +102,30 @@ def _add_budget(limit: int, budget: int) -> int:
 
 def hard_quota(quota: Quota) -> Quota:
     """把回退额度叠加进上限，得到「硬上限」配额，用于区分回退区间与真正拦截。"""
-    return Quota(
+    return replace(
+        quota,
         call_limit=_add_budget(quota.call_limit, quota.fallback_call_limit),
         token_limit=_add_budget(quota.token_limit, quota.fallback_token_limit),
-        window_hours=quota.window_hours,
-        enabled=quota.enabled,
     )
+
+
+def _evaluate(
+    enabled: bool, call_limit: int, token_limit: int, used_calls: int, used_tokens: int
+) -> tuple[bool, str | None, int, int]:
+    """长短窗口共用的超限判定：调用数硬限、Token 软限、``-1`` 不限、停用则跳过。"""
+    if not enabled:
+        return (False, None, 0, 0)
+    if call_limit >= 0 and used_calls + 1 > call_limit:
+        return (True, "calls", used_calls, call_limit)
+    if token_limit >= 0 and used_tokens >= token_limit:
+        return (True, "tokens", used_tokens, token_limit)
+    return (False, None, 0, 0)
 
 
 def evaluate_scope(
     quota: Quota, used_calls: int, used_tokens: int
 ) -> tuple[bool, str | None, int, int]:
-    """判断「再来一次请求」是否会超限。
+    """判断「再来一次请求」在**短窗口**上是否会超限。
 
     Returns:
         ``(blocked, metric, used, limit)``。``metric`` 为 ``"calls"`` 或 ``"tokens"``。
@@ -99,72 +133,125 @@ def evaluate_scope(
     规则：调用数为硬限（``used + 1 > limit``）；Token 为软限（窗口内累计 ``>= limit``，
     因为请求前无法预知本次消耗）。``-1`` 表示该指标不限，调用数先于 Token 检查。
     """
-    if not quota.enabled:
-        return (False, None, 0, 0)
-    if quota.call_limit >= 0 and used_calls + 1 > quota.call_limit:
-        return (True, "calls", used_calls, quota.call_limit)
-    if quota.token_limit >= 0 and used_tokens >= quota.token_limit:
-        return (True, "tokens", used_tokens, quota.token_limit)
-    return (False, None, 0, 0)
+    return _evaluate(
+        quota.enabled, quota.call_limit, quota.token_limit, used_calls, used_tokens
+    )
+
+
+def evaluate_long(
+    quota: Quota, long_calls: int, long_tokens: int
+) -> tuple[bool, str | None, int, int]:
+    """同 ``evaluate_scope``，但针对**长窗口**的上限与用量。"""
+    return _evaluate(
+        quota.enabled, quota.long_calls, quota.long_tokens, long_calls, long_tokens
+    )
+
+
+def _long_decision(item: ScopeUsage, now: float) -> Decision | None:
+    """长窗口判定：命中即拦截（不参与回退），未命中返回 ``None``。"""
+    blocked, metric, used, limit = evaluate_long(
+        item.quota, item.long_calls, item.long_tokens
+    )
+    if not blocked:
+        return None
+    remaining = 0.0 if item.long_end is None else max(0.0, item.long_end - now)
+    return Decision(
+        blocked=True,
+        outcome=OUTCOME_BLOCK,
+        scope=item.scope,
+        metric=metric,
+        used=used,
+        limit=limit,
+        window_hours=item.quota.window_hours,
+        reset_in=remaining,
+        window=WINDOW_LONG,
+        window_days=item.quota.long_window_days,
+    )
+
+
+def _short_decision(item: ScopeUsage, now: float) -> Decision | None:
+    """短窗口判定：返回拦截或回退判定，未超限返回 ``None``。"""
+    quota = item.quota
+    blocked, metric, used, limit = evaluate_scope(quota, item.calls, item.tokens)
+    if not blocked:
+        return None
+    # 已超常规上限：用「硬上限」配额再判一次，区分回退区间与真正拦截。
+    hard_blocked, h_metric, h_used, h_limit = evaluate_scope(
+        hard_quota(quota), item.calls, item.tokens
+    )
+    reset_in = reset_in_seconds(item.oldest, now, quota.window_hours)
+    if hard_blocked or not quota.fallback_provider_id:
+        return Decision(
+            blocked=True,
+            outcome=OUTCOME_BLOCK,
+            scope=item.scope,
+            metric=h_metric if hard_blocked else metric,
+            used=h_used if hard_blocked else used,
+            limit=h_limit if hard_blocked else limit,
+            window_hours=quota.window_hours,
+            reset_in=reset_in,
+        )
+    return Decision(
+        blocked=False,
+        outcome=OUTCOME_FALLBACK,
+        scope=item.scope,
+        metric=metric,
+        used=used,
+        limit=limit,
+        window_hours=quota.window_hours,
+        reset_in=reset_in,
+        fallback_provider_id=quota.fallback_provider_id,
+    )
 
 
 def decide_scopes(items: Sequence[ScopeUsage], now: float) -> Decision:
     """对多个作用域依次判定，返回三态结果（正常 / 回退 / 拦截）。
 
-    用于群聊「全群 + 群内成员」双作用域同时生效。优先级：任一作用域达到硬上限即
-    **拦截**（立即返回）；否则若有作用域处于「常规上限 < 用量 <= 硬上限」的**回退**
-    区间，则返回第一个回退判定（携带该作用域的备用供应商）；都未超限则**正常**。
+    用于群聊「全群 + 群内成员」双作用域同时生效。先整体过一遍**长窗口**：任一作用域
+    长窗口耗尽即拦截（长窗口不参与回退）。再过**短窗口**：任一作用域达到硬上限即
+    拦截；否则若有作用域处于「常规上限 < 用量 <= 硬上限」的回退区间，则返回第一个
+    回退判定（携带该作用域的备用供应商）；都未超限则正常。
 
     调用方须保证：仅当全局开启回退、且某实体备用供应商有效时，传入 quota 的
     ``fallback_*_limit`` 才为正；否则应清零，使硬上限=常规上限，从而超限即拦截。
     """
+    enabled = [item for item in items if item.quota.enabled]
+    for item in enabled:
+        decision = _long_decision(item, now)
+        if decision is not None:
+            return decision
     fallback: Decision | None = None
-    for scope, quota, used_calls, used_tokens, oldest in items:
-        if not quota.enabled:
+    for item in enabled:
+        decision = _short_decision(item, now)
+        if decision is None:
             continue
-        blocked, metric, used, limit = evaluate_scope(quota, used_calls, used_tokens)
-        if not blocked:
-            continue
-        # 已超常规上限：用「硬上限」配额再判一次，区分回退区间与真正拦截。
-        hard_blocked, h_metric, h_used, h_limit = evaluate_scope(
-            hard_quota(quota), used_calls, used_tokens
-        )
-        if hard_blocked or not quota.fallback_provider_id:
-            return Decision(
-                blocked=True,
-                outcome=OUTCOME_BLOCK,
-                scope=scope,
-                metric=h_metric if hard_blocked else metric,
-                used=h_used if hard_blocked else used,
-                limit=h_limit if hard_blocked else limit,
-                window_hours=quota.window_hours,
-                reset_in=reset_in_seconds(oldest, now, quota.window_hours),
-            )
+        if decision.blocked:
+            return decision
         if fallback is None:
-            fallback = Decision(
-                blocked=False,
-                outcome=OUTCOME_FALLBACK,
-                scope=scope,
-                metric=metric,
-                used=used,
-                limit=limit,
-                window_hours=quota.window_hours,
-                reset_in=reset_in_seconds(oldest, now, quota.window_hours),
-                fallback_provider_id=quota.fallback_provider_id,
-            )
+            fallback = decision
     if fallback is not None:
         return fallback
     return Decision(blocked=False, outcome=OUTCOME_NORMAL)
 
 
-def _format_hours(window_hours: float) -> str:
-    return str(int(window_hours)) if float(window_hours).is_integer() else str(window_hours)
+def _format_number(value: float) -> str:
+    """去掉整数的小数尾巴：``5.0`` → ``"5"``，``1.5`` → ``"1.5"``。"""
+    return str(int(value)) if float(value).is_integer() else str(value)
+
+
+def _window_label(decision: Decision) -> str:
+    """``短窗口(5小时)`` / ``长窗口(7天)``。"""
+    name = WINDOW_LABELS.get(decision.window, WINDOW_LABELS[WINDOW_SHORT])
+    if decision.window == WINDOW_LONG:
+        return f"{name}({_format_number(decision.window_days)}天)"
+    return f"{name}({_format_number(decision.window_hours)}小时)"
 
 
 def format_block_message(template: str, decision: Decision) -> str:
     """用判定结果渲染拦截提示模板，遇到未知变量时退回安全文案。"""
     scope_label = SCOPE_LABELS.get(decision.scope or "", decision.scope or "")
     metric_label = METRIC_LABELS.get(decision.metric or "", decision.metric or "")
+    window_label = _window_label(decision)
     values = {
         "scope": decision.scope or "",
         "scope_label": scope_label,
@@ -172,14 +259,16 @@ def format_block_message(template: str, decision: Decision) -> str:
         "metric_label": metric_label,
         "used": decision.used,
         "limit": decision.limit,
-        "window_hours": _format_hours(decision.window_hours),
+        "window_hours": _format_number(decision.window_hours),
+        "window_days": _format_number(decision.window_days),
+        "window_label": window_label,
         "reset_in": format_duration(decision.reset_in),
     }
     try:
         return template.format(**values)
     except (KeyError, IndexError, ValueError):
         return (
-            f"已达使用上限（{scope_label}{metric_label}："
+            f"已达使用上限（{scope_label}{window_label}{metric_label}："
             f"{decision.used}/{decision.limit}），约 "
             f"{format_duration(decision.reset_in)} 后恢复。"
         )

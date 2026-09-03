@@ -11,6 +11,7 @@ import asyncio
 import copy
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,17 @@ except ImportError:  # pragma: no cover - 兼容旧版本 AstrBot
 try:  # 部署时作为 data.plugins.<name>.main 加载
     from .api.routes import QuotaApiMixin
     from .core.aggregator import Aggregator
+    from .core.cycles import (
+        ACTOR_ADMIN,
+        ACTOR_SELF,
+        REFUSAL_MESSAGES,
+        allowance,
+        check_self_reset,
+    )
     from .core.models import (
+        DEFAULT_LONG_WINDOW_DAYS,
+        DEFAULT_SELF_RESET_LONG,
+        DEFAULT_SELF_RESET_SHORT,
         OUTCOME_BLOCK,
         OUTCOME_FALLBACK,
         SCOPE_GROUP,
@@ -37,6 +48,9 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
         SCOPE_MEMBER_DEFAULT,
         SCOPE_PRIVATE,
         SCOPE_USER_DEFAULT,
+        VALID_WINDOWS,
+        WINDOW_LABELS,
+        WINDOW_SHORT,
         Decision,
         Override,
         Quota,
@@ -45,18 +59,46 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
         scopes_for,
     )
     from .core.quota import (
+        ScopeUsage,
         decide_scopes,
         format_block_message,
+        merge_fields,
         merge_override,
         resolve_quota,
     )
+    from .core.requests import (
+        REQUEST_PENDING,
+        approve,
+        decision_text,
+        deny,
+        describe,
+        mark_notified,
+        new_request,
+        validate_new_request,
+    )
     from .core.storage import Storage
-    from .core.windows import SECONDS_PER_DAY, window_cutoff
+    from .core.windows import (
+        SECONDS_PER_DAY,
+        format_duration,
+        reset_in_seconds,
+        window_cutoff,
+    )
     from .core.writer import UsageWriter
+    from .services.cycle_service import CycleService
 except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜底
     from api.routes import QuotaApiMixin
     from core.aggregator import Aggregator
+    from core.cycles import (
+        ACTOR_ADMIN,
+        ACTOR_SELF,
+        REFUSAL_MESSAGES,
+        allowance,
+        check_self_reset,
+    )
     from core.models import (
+        DEFAULT_LONG_WINDOW_DAYS,
+        DEFAULT_SELF_RESET_LONG,
+        DEFAULT_SELF_RESET_SHORT,
         OUTCOME_BLOCK,
         OUTCOME_FALLBACK,
         SCOPE_GROUP,
@@ -64,6 +106,9 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
         SCOPE_MEMBER_DEFAULT,
         SCOPE_PRIVATE,
         SCOPE_USER_DEFAULT,
+        VALID_WINDOWS,
+        WINDOW_LABELS,
+        WINDOW_SHORT,
         Decision,
         Override,
         Quota,
@@ -72,16 +117,35 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
         scopes_for,
     )
     from core.quota import (
+        ScopeUsage,
         decide_scopes,
         format_block_message,
+        merge_fields,
         merge_override,
         resolve_quota,
     )
+    from core.requests import (
+        REQUEST_PENDING,
+        approve,
+        decision_text,
+        deny,
+        describe,
+        mark_notified,
+        new_request,
+        validate_new_request,
+    )
     from core.storage import Storage
-    from core.windows import SECONDS_PER_DAY, window_cutoff
+    from core.windows import (
+        SECONDS_PER_DAY,
+        format_duration,
+        reset_in_seconds,
+        window_cutoff,
+    )
     from core.writer import UsageWriter
+    from services.cycle_service import CycleService
 
 PLUGIN_NAME = "astrbot_plugin_quota_hub"
+ADMIN_ONLY_TIP = "⚠️ 该指令仅管理员可用"
 MAINTENANCE_INTERVAL = 300.0  # 后台扫描/清理周期（秒）
 GROUP_NAME_REFRESH_INTERVAL = 600.0  # 经协议刷新群名的最小间隔（秒）
 MEMBER_NAME_TTL = 300.0  # 群成员昵称缓存有效期（秒）
@@ -106,17 +170,24 @@ def _on_waiting_llm_request(priority: int):
 
 HELP_TEXT = (
     "📊 配额中枢指令：\n"
-    "/quota me —— 查询自己的用量与剩余\n"
+    "/quota me —— 查询自己的用量、剩余重置次数与申请状态\n"
+    "/quota reset me [long] —— 自助重置自己的短 / 长窗口（消耗重置次数）\n"
+    "/quota request short|long [数量] [理由] —— 申请追加重置次数\n"
     "（以下需管理员）\n"
-    "/quota set user <用户ID> <次数> <Token> [小时]\n"
-    "/quota set group <群号> <次数> <Token> [小时]\n"
-    "/quota set member <群号> <用户ID> <次数> <Token> [小时]\n"
-    "/quota set members <群号> <次数> <Token> [小时] —— 某群全体成员的默认配额\n"
-    "/quota set userdef <用户ID> <次数> <Token> [小时] —— 该用户在所有群的成员默认\n"
-    "  次数/Token 填 -1 表示不限，小时省略则用默认窗口\n"
+    "/quota set user|group|member|members|userdef <...> <次数> <Token> [小时]\n"
+    "  members=某群全体成员默认，userdef=该用户在所有群的成员默认\n"
+    "/quota setlong user|group|member|members|userdef <...> <次数> <Token> [天数]\n"
+    "  只改长窗口字段；次数/Token 填 -1 表示不限\n"
+    "/quota setreset user|member|members|userdef <...> <短窗次数> <长窗次数>\n"
     "/quota clear user|group|member|members|userdef <...> —— 删除覆盖\n"
-    "/quota reset user|group|member <...> —— 清空当前窗口用量\n"
-    "  （reset member 会连带扣减全群共享用量；已固化的历史统计不受影响）\n"
+    "/quota reset user|group|member <...> [long] —— 重置某实体（不消耗次数）\n"
+    "  （重置只是记标记 / 关周期，不删除用量记录，历史统计不受影响）\n"
+    "/quota grant user <用户ID> <短> <长> —— 为私聊实体发放重置次数\n"
+    "/quota grant member <群号> <用户ID> <短> <长>\n"
+    "/quota requests —— 列出待审批申请\n"
+    "/quota approve <id> [数量] —— 批准申请\n"
+    "/quota deny <id> [理由] —— 拒绝申请\n"
+    "/quota session —— 打印当前会话标识（填入「申请通知会话列表」）\n"
     "/quota remark <群号> [备注] —— 设置/清除群备注\n"
     "/quota monitor add|del group|user <ID> —— 维护监控名单\n"
     "/quota exempt add|del group|user <ID> —— 维护白名单\n"
@@ -149,7 +220,14 @@ class QuotaHub(QuotaApiMixin, Star):
         # 用纳秒时戳作 eid 起点，保证 eid 跨重启全局唯一（见 Aggregator 注释）
         self.aggregator = Aggregator(eid_base=time.time_ns())
         self.writer = UsageWriter(self.storage, logger=logger)
+        # 周期 / 重置标记 / 重置次数的编排（缓存 + 落盘 + 聚合器同步）
+        self.service = CycleService(
+            self.storage, self.aggregator, self._now, self._resolve_quota, logger
+        )
         self._overrides: dict[ScopeKey, Override] = {}
+        # 解析后配额的记忆化缓存：热路径每次判定要解析 2~3 个实体的多层覆盖，
+        # 结果只随「覆盖」与「配置」变化，故在这两处变更时整体清空。
+        self._quota_cache: dict[ScopeKey, Quota] = {}
         self._maintenance_task: asyncio.Task[None] | None = None
         # 名称/备注缓存（热路径只读写内存；名称定期落盘，备注写入即落盘）
         self._group_names: dict[str, str] = {}
@@ -168,13 +246,21 @@ class QuotaHub(QuotaApiMixin, Star):
     async def initialize(self) -> None:
         await self.storage.initialize()
         self._overrides = {ov.key: ov for ov in await self.storage.list_overrides()}
+        self._invalidate_quota_cache()
         self._load_meta_cache(await self.storage.load_meta())
+        # 顺序不可颠倒：先恢复周期状态与重置标记，再回填用量事件，
+        # 否则标记之前的记录会被重新加回短窗口（见 docs/adr/0001）。
+        await self.service.restore()
         cutoff = window_cutoff(self._now(), self._max_window_hours())
         self.aggregator.add_events(await self.storage.load_recent(cutoff))
         await self.writer.start()
         self._maintenance_task = asyncio.create_task(self._maintenance_loop())
-        logger.info("quota_hub 已就绪：恢复 %d 个桶、%d 条覆盖。",
-                    self.aggregator.bucket_count(), len(self._overrides))
+        logger.info(
+            "quota_hub 已就绪：恢复 %d 个桶、%d 条覆盖、%d 个周期状态。",
+            self.aggregator.bucket_count(),
+            len(self._overrides),
+            len(self.service.known_keys()),
+        )
 
     def _load_meta_cache(self, rows: list[tuple[str, str, str, str]]) -> None:
         for kind, entity_id, name, remark in rows:
@@ -223,6 +309,15 @@ class QuotaHub(QuotaApiMixin, Star):
             try:
                 await asyncio.sleep(MAINTENANCE_INTERVAL)
                 now = self._now()
+                # 惰性推进：把有周期的实体结账（补满次数、作废过期申请）；
+                # 无周期的实体没有到期可推，跳过以免每轮空跑全部历史实体
+                await self.service.touch_all(self.service.active_keys(), now)
+                # 回收退化成「等价于从未出现」的缓存状态，避免 _states 无界增长
+                await self.service.reclaim(
+                    now, window_cutoff(now, self._max_window_hours())
+                )
+                # 配额缓存同样按实体增长，定期整体丢弃（下次判定按需重算）
+                self._invalidate_quota_cache()
                 self.aggregator.sweep(now, self._max_window_hours())
                 # 回退提示去重表：丢弃早于最大窗口的记录，避免无界增长
                 notice_cutoff = now - self._max_window_hours() * 3600
@@ -236,11 +331,13 @@ class QuotaHub(QuotaApiMixin, Star):
                 horizon = await self.storage.rollup_hourly(now)
                 retention = int(self.config.get("retention_days", 30) or 0)
                 if retention > 0:
-                    # 双护栏：不清仍在最大限流窗口内的明细（误配 retention < 窗口
-                    # 时保护重启恢复），也不清尚未固化进历史汇总的明细
+                    # 三护栏：不清仍在最大限流窗口内的明细（误配 retention < 窗口
+                    # 时保护重启恢复）、不清最长长窗口天数内的明细（长窗口累计值
+                    # 启动时要从明细重算，见 docs/adr/0002），也不清尚未固化的明细
+                    keep_days = max(retention, self._max_long_days())
                     await self.storage.purge_old(
                         min(
-                            now - retention * SECONDS_PER_DAY,
+                            now - keep_days * SECONDS_PER_DAY,
                             window_cutoff(now, self._max_window_hours()),
                             horizon,
                         )
@@ -281,25 +378,84 @@ class QuotaHub(QuotaApiMixin, Star):
         except (TypeError, ValueError):
             return default
 
+    def _config_bool(self, key: str, default: bool) -> bool:
+        value = self.config.get(key, default)
+        return default if value is None else bool(value)
+
+    def _long_window_days(self) -> float:
+        """全局长窗口天数；非正值（误配）回落默认，避免周期开窗即到期。"""
+        try:
+            value = float(self.config.get("long_window_days", DEFAULT_LONG_WINDOW_DAYS))
+        except (TypeError, ValueError):
+            return DEFAULT_LONG_WINDOW_DAYS
+        return value if value > 0 else DEFAULT_LONG_WINDOW_DAYS
+
+    def _max_long_days(self) -> float:
+        """明细清理护栏用的最长长窗口天数。
+
+        取三者最大：全局配置、所有覆盖里的天数、**仍在进行中的最早周期已跨过的
+        天数**。最后一项不可省：天数被调小（或覆盖被删）后，此前开的老周期仍按
+        原跨度运行，只看配置值会把它重启后重算长窗口所需的明细提前清掉
+        （见 docs/adr/0002），表现为重启后长窗口用量凭空归零。
+        """
+        base = self._long_window_days()
+        for ov in self._overrides.values():
+            if ov.long_window_days:
+                base = max(base, float(ov.long_window_days))
+        earliest = self.service.earliest_active_start()
+        if earliest is not None:
+            base = max(base, (self._now() - earliest) / SECONDS_PER_DAY)
+        return base
+
+    def _request_max_count(self) -> int:
+        return max(1, self._config_int("request_max_count", 3))
+
+    def _query_denied_message(self) -> str:
+        return str(self.config.get("query_denied_message", "") or "管理员未开放配额查询")
+
     def _id_set(self, key: str) -> set[str]:
         return {normalize_id(x) for x in (self.config.get(key) or []) if normalize_id(x)}
 
     def _defaults_for(self, scope: str) -> Quota:
-        window = self._window_hours()
-        # 回退默认对三作用域统一（可被逐实体覆盖），随 quota 一并参与解析。
-        fb = dict(
-            fallback_provider_id=self._fallback_provider_id(),
-            fallback_call_limit=self._fallback_call_limit(),
-            fallback_token_limit=self._fallback_token_limit(),
-        )
+        # 回退默认与长窗口 / 重置次数默认对三作用域统一（可被逐实体覆盖），
+        # 随 quota 一并参与解析。group 作用域的 self_reset_* 没有意义（群池不可
+        # 自助重置），保持默认值即可。
+        common = {
+            "window_hours": self._window_hours(),
+            "fallback_provider_id": self._fallback_provider_id(),
+            "fallback_call_limit": self._fallback_call_limit(),
+            "fallback_token_limit": self._fallback_token_limit(),
+            "long_window_days": self._long_window_days(),
+            "self_reset_short": max(
+                0, self._config_int("self_reset_short_count", DEFAULT_SELF_RESET_SHORT)
+            ),
+            "self_reset_long": max(
+                0, self._config_int("self_reset_long_count", DEFAULT_SELF_RESET_LONG)
+            ),
+        }
         if scope == SCOPE_PRIVATE:
-            return Quota(self._config_int("default_private_calls", 50),
-                         self._config_int("default_private_tokens", -1), window, **fb)
+            return Quota(
+                call_limit=self._config_int("default_private_calls", 50),
+                token_limit=self._config_int("default_private_tokens", -1),
+                long_calls=self._config_int("default_private_long_calls", -1),
+                long_tokens=self._config_int("default_private_long_tokens", -1),
+                **common,
+            )
         if scope == SCOPE_GROUP:
-            return Quota(self._config_int("default_group_calls", 200),
-                         self._config_int("default_group_tokens", 1000000), window, **fb)
-        return Quota(self._config_int("default_member_calls", 30),
-                     self._config_int("default_member_tokens", -1), window, **fb)
+            return Quota(
+                call_limit=self._config_int("default_group_calls", 200),
+                token_limit=self._config_int("default_group_tokens", 1000000),
+                long_calls=self._config_int("default_group_long_calls", -1),
+                long_tokens=self._config_int("default_group_long_tokens", -1),
+                **common,
+            )
+        return Quota(
+            call_limit=self._config_int("default_member_calls", 30),
+            token_limit=self._config_int("default_member_tokens", -1),
+            long_calls=self._config_int("default_member_long_calls", -1),
+            long_tokens=self._config_int("default_member_long_tokens", -1),
+            **common,
+        )
 
     # --- 回退（备用模型）配置 -------------------------------------------
 
@@ -368,6 +524,19 @@ class QuotaHub(QuotaApiMixin, Star):
         return resolve_quota(self._defaults_for(SCOPE_MEMBER), md)
 
     def _resolve_quota(self, key: ScopeKey) -> Quota:
+        """解析后的配额（带记忆化）；覆盖或配置变更时须调用 ``_invalidate_quota_cache``。"""
+        cached = self._quota_cache.get(key)
+        if cached is not None:
+            return cached
+        quota = self._compute_quota(key)
+        self._quota_cache[key] = quota
+        return quota
+
+    def _invalidate_quota_cache(self) -> None:
+        """清空配额缓存：覆盖增删改、配置保存后都必须调用（默认值也参与解析）。"""
+        self._quota_cache.clear()
+
+    def _compute_quota(self, key: ScopeKey) -> Quota:
         # member 走四层链（后者优先）：
         # 全局成员默认 → 群成员默认覆盖 → 用户级成员默认覆盖 → 具体成员覆盖
         if key.scope == SCOPE_MEMBER:
@@ -378,11 +547,9 @@ class QuotaHub(QuotaApiMixin, Star):
             defaults = self._defaults_for(key.scope)
         quota = resolve_quota(defaults, self._overrides.get(key))
         if quota.window_hours <= 0:  # 防御：窗口 <=0 会驱逐全部用量、变相停用限流
-            quota = Quota(
-                quota.call_limit, quota.token_limit, self._window_hours(), quota.enabled,
-                quota.fallback_provider_id, quota.fallback_call_limit,
-                quota.fallback_token_limit,
-            )
+            quota = replace(quota, window_hours=self._window_hours())
+        if quota.long_window_days <= 0:  # 防御：天数 <=0 会让周期开窗即到期
+            quota = replace(quota, long_window_days=self._long_window_days())
         return quota
 
     @staticmethod
@@ -394,7 +561,12 @@ class QuotaHub(QuotaApiMixin, Star):
             or quota.fallback_token_limit
         ):
             return quota
-        return Quota(quota.call_limit, quota.token_limit, quota.window_hours, quota.enabled)
+        return replace(
+            quota,
+            fallback_provider_id="",
+            fallback_call_limit=0,
+            fallback_token_limit=0,
+        )
 
     def _save_config(self) -> None:
         save = getattr(self.config, "save_config", None)
@@ -448,6 +620,21 @@ class QuotaHub(QuotaApiMixin, Star):
         action = result.get("over_limit_action")
         if action is not None and action not in VALID_OVER_LIMIT_ACTIONS:
             raise ValueError("over_limit_action 必须是 block 或 fallback")
+        days = result.get("long_window_days")
+        if days is not None and days <= 0:
+            raise ValueError("long_window_days 必须大于 0")
+        for key in ("self_reset_short_count", "self_reset_long_count"):
+            value = result.get(key)
+            if value is not None and value < 0:
+                raise ValueError(f"{key} 不能为负数")
+        max_count = result.get("request_max_count")
+        if max_count is not None and max_count < 1:
+            raise ValueError("request_max_count 必须大于等于 1")
+        sessions = result.get("request_notify_sessions")
+        if sessions is not None:
+            result["request_notify_sessions"] = [
+                str(x).strip() for x in sessions if str(x).strip()
+            ]
         # 选择回退时校验备用供应商存在；部分更新时回落到已存配置值。
         effective_action = action if action is not None else self._over_limit_action()
         if effective_action == OVER_LIMIT_FALLBACK:
@@ -465,6 +652,7 @@ class QuotaHub(QuotaApiMixin, Star):
         for key, value in cfg.items():
             self.config[key] = value
         self._save_config()
+        self._invalidate_quota_cache()  # 默认值参与解析，改配置即改所有实体的配额
 
     # --- 覆盖 / 重置 ----------------------------------------------------
 
@@ -472,6 +660,8 @@ class QuotaHub(QuotaApiMixin, Star):
         old = self._overrides.get(ov.key)
         await self.storage.upsert_override(ov)
         self._overrides[ov.key] = ov
+        # 覆盖可能是 member_default / user_default，会影响其它键，故整体清空
+        self._invalidate_quota_cache()
         # 专属窗口变更会改变该实体的有效窗口；内存驱逐不可逆，须从 DB 重建回填
         if (old.window_hours if old else None) != ov.window_hours:
             await self._rebuild_usage()
@@ -593,23 +783,29 @@ class QuotaHub(QuotaApiMixin, Star):
     async def _clear_override(self, scope: str, group_id: str, user_id: str) -> bool:
         deleted = await self.storage.delete_override(scope, group_id, user_id)
         removed = self._overrides.pop(ScopeKey(scope, group_id, user_id), None)
+        self._invalidate_quota_cache()
         # 删除带专属窗口的覆盖后该实体回落默认窗口，重建以对齐内存用量
         if removed is not None and removed.window_hours is not None:
             await self._rebuild_usage()
         return deleted
 
-    async def _reset_entity(self, scope: str, group_id: str, user_id: str) -> None:
-        await self.writer.flush()  # 确保已入队的 INSERT 先落盘，避免重建时漏掉
-        await self.storage.delete_events(scope, group_id, user_id)
-        if scope == SCOPE_PRIVATE:
-            self.aggregator.drop_private(user_id)
-            return
-        # group / member 均落在某个群上：先从剩余行查好，再「drop + add」同步原子替换，
-        # 避免在 await 间隙出现该群短暂零用量（被绕过限流）。
-        cutoff = window_cutoff(self._now(), self._max_window_hours())
-        rows = await self.storage.load_events_for_group(group_id, cutoff)
-        self.aggregator.drop_group(group_id)
-        self.aggregator.add_events(rows)
+    async def _reset_entity(
+        self,
+        scope: str,
+        group_id: str,
+        user_id: str,
+        window: str = WINDOW_SHORT,
+        actor: str = ACTOR_ADMIN,
+        actor_id: str = "",
+    ) -> None:
+        """管理员 / 中台重置：写重置标记或关闭周期，**不**删除用量事件。
+
+        见 docs/adr/0001：重置只改变限流的统计起点，历史统计与群共享池的其他
+        成员都不受影响（旧的「reset member 连带扣减群池」行为已移除）。
+        """
+        key = ScopeKey(scope, group_id, user_id)
+        await self.service.touch(key, self._now())
+        await self.service.reset(key, window, actor, actor_id, consume=False)
 
     # --- 生效范围判定 ---------------------------------------------------
 
@@ -634,6 +830,7 @@ class QuotaHub(QuotaApiMixin, Star):
         return any(prefix and text.startswith(prefix) for prefix in prefixes)
 
     def _decide(self, keys: list[ScopeKey], now: float) -> Decision:
+        """同步判定：长窗口到期须由调用方先 ``await service.touch_all(keys, now)``。"""
         action_fallback = self._over_limit_action() == OVER_LIMIT_FALLBACK
         provider_ok: dict[str, bool] = {}  # 单次判定内缓存供应商有效性
         items = []
@@ -649,7 +846,20 @@ class QuotaHub(QuotaApiMixin, Star):
             if not usable:
                 quota = self._strip_fallback(quota)
             calls, tokens, oldest = self.aggregator.usage(key, now, quota.window_hours)
-            items.append((key.scope, quota, calls, tokens, oldest))
+            long_calls, long_tokens = self.aggregator.long_usage(key)
+            items.append(
+                ScopeUsage(
+                    scope=key.scope,
+                    quota=quota,
+                    calls=calls,
+                    tokens=tokens,
+                    oldest=oldest,
+                    long_calls=long_calls,
+                    long_tokens=long_tokens,
+                    # 传入已解析的配额，避免在 long_end 内再解析一次
+                    long_end=self.service.long_end(key, quota),
+                )
+            )
         return decide_scopes(items, now)
 
     @staticmethod
@@ -676,7 +886,10 @@ class QuotaHub(QuotaApiMixin, Star):
         user_id = normalize_id(event.get_sender_id())
         if not user_id or not self._is_subject_to_limit(group_id, user_id):
             return
-        decision = self._decide(scopes_for(group_id, user_id), self._now())
+        keys = scopes_for(group_id, user_id)
+        now = self._now()
+        await self.service.touch_all(keys, now)
+        decision = self._decide(keys, now)
         if decision.outcome == OUTCOME_FALLBACK and decision.fallback_provider_id:
             event.set_extra("selected_provider", decision.fallback_provider_id)
             # 记录预选结果，供 _enforce 对账：只有真正切换了供应商才发回退提示
@@ -699,6 +912,8 @@ class QuotaHub(QuotaApiMixin, Star):
         self._capture_names(event, group_id, user_id)
         keys = scopes_for(group_id, user_id)
         now = self._now()
+        # 判定前推进长窗口到期（惰性），否则已到期的周期会继续拦截
+        await self.service.touch_all(keys, now)
         # 此处重新判定（而非复用 _preselect_fallback 的结果）：本钩子是放行/拦截/记账的
         # 权威判定点，以判定时刻的最新用量为准；预选钩子仅负责更早地切换供应商。
         decision = self._decide(keys, now)
@@ -719,7 +934,21 @@ class QuotaHub(QuotaApiMixin, Star):
             )
             return
 
-        # 回退区间：供应商已在 on_waiting_llm_request 预切换，此处仅按需提示一次并照常记账。
+        # 放行且计入。判定与记账之间不得有 await：一旦让出，并发请求会读到同一份
+        # 旧用量而超发。因此先同步完成「开窗 + 计数 + 入队」，再 await 落盘。
+        # 开窗必须早于 record_call，否则本次调用不计入长窗口；无论长窗口配额
+        # 是否为 -1 都开窗。
+        opened = self.service.open_if_needed(keys, now)
+        eid = self.aggregator.record_call(keys, now)
+        model = str(getattr(req, "model", "") or "")
+        self.writer.enqueue_insert(
+            (eid, int(now), self._platform_of(event), group_id, user_id, 1, 0, model)
+        )
+        setattr(event, "_quota_hub_eid", eid)
+        await self.service.persist_states(opened)
+
+        # 回退区间：供应商已在 on_waiting_llm_request 预切换，此处仅按需提示一次。
+        # 放在记账之后：提示是 await，留在判定与记账之间会重新引入让出间隙。
         if decision.outcome == OUTCOME_FALLBACK and decision.fallback_provider_id:
             preselected = str(event.get_extra("_quota_hub_preselected") or "")
             if preselected == decision.fallback_provider_id:
@@ -738,13 +967,6 @@ class QuotaHub(QuotaApiMixin, Star):
                 decision.scope, decision.metric, decision.used, decision.limit,
                 decision.fallback_provider_id, group_id, user_id,
             )
-
-        eid = self.aggregator.record_call(keys, now)
-        model = str(getattr(req, "model", "") or "")
-        self.writer.enqueue_insert(
-            (eid, int(now), self._platform_of(event), group_id, user_id, 1, 0, model)
-        )
-        setattr(event, "_quota_hub_eid", eid)
 
     async def _maybe_send_fallback_notice(
         self, event: AstrMessageEvent, decision: Decision
@@ -799,25 +1021,81 @@ class QuotaHub(QuotaApiMixin, Star):
 
     @quota_root.command("me")
     async def quota_me(self, event: AstrMessageEvent):
+        if not self._config_bool("allow_user_query", True) and not event.is_admin():
+            yield event.plain_result(f"⚠️ {self._query_denied_message()}")
+            return
         group_id = normalize_id(event.get_group_id())
         user_id = normalize_id(event.get_sender_id())
+        keys = scopes_for(group_id, user_id)
+        now = self._now()
+        await self.service.touch_all(keys, now)  # 查询前推进到期
         lines = ["📊 你的配额用量："]
-        for key in scopes_for(group_id, user_id):
-            lines.append(self._status_line(key))
+        for key in keys:
+            lines.extend(self._status_lines(key, now))
+        # 自助重置次数与申请状态只针对「自己」的实体：群里是成员实体，私聊是私聊实体
+        lines.extend(await self._self_service_lines(keys[-1]))
         yield event.plain_result("\n".join(lines))
 
-    def _status_line(self, key: ScopeKey) -> str:
+    def _status_lines(self, key: ScopeKey, now: float) -> list[str]:
+        """某作用域的两行状态：短窗口一行（含恢复时间）、长窗口一行（含到期时刻）。"""
         quota = self._resolve_quota(key)
-        now = self._now()
-        calls, tokens, oldest = self.aggregator.usage(key, now, quota.window_hours)
+        label = key.label()
         if not quota.enabled:
-            return f"· {key.label()}：不限"
-        call_part = "不限" if quota.call_limit < 0 else f"{calls}/{quota.call_limit}"
-        token_part = "不限" if quota.token_limit < 0 else f"{tokens}/{quota.token_limit}"
-        return (
-            f"· {key.label()}：调用 {call_part}，Token {token_part}"
-            f"（窗口 {self._fmt_hours(quota.window_hours)}h）"
+            return [f"· {label}：不限（该实体已停用限制）"]
+        calls, tokens, oldest = self.aggregator.usage(key, now, quota.window_hours)
+        short = (
+            f"· {label} 短窗口({self._fmt_hours(quota.window_hours)}小时)："
+            f"调用 {self._fmt_used(calls, quota.call_limit)}，"
+            f"Token {self._fmt_used(tokens, quota.token_limit)}"
         )
+        if oldest is not None:
+            recover = reset_in_seconds(oldest, now, quota.window_hours)
+            short += f"，约 {format_duration(recover)} 后开始恢复"
+        long_calls, long_tokens = self.aggregator.long_usage(key)
+        end = self.service.long_end(key, quota)  # 复用上面解析出的配额
+        long = (
+            f"· {label} 长窗口({self._fmt_hours(quota.long_window_days)}天)："
+            f"调用 {self._fmt_used(long_calls, quota.long_calls)}，"
+            f"Token {self._fmt_used(long_tokens, quota.long_tokens)}"
+        )
+        long += f"，{self._fmt_time(end)} 到期" if end is not None else "，当前无进行中的周期"
+        return [short, long]
+
+    async def _self_service_lines(self, key: ScopeKey) -> list[str]:
+        """剩余重置次数 + 待审批申请 + 未送达的审批结果（展示后置 notified）。"""
+        state = self.service.state_of(key)
+        lines = [
+            f"· 剩余自助重置次数：短窗口 {state.short_allowance} 次，"
+            f"长窗口 {state.long_allowance} 次"
+        ]
+        try:
+            pending = await self.service.pending_request(key)
+            undelivered = await self.storage.list_undelivered(key)
+        except Exception as exc:  # noqa: BLE001 - 查询失败不应让整条回复失败
+            logger.warning("quota_hub 读取申请状态失败: %s", exc)
+            return lines
+        if pending is not None:
+            lines.append(f"· 待审批申请：{describe(pending)}")
+        for req in undelivered:
+            lines.append(f"· {decision_text(req)}")
+            await self._mark_request_notified(req)
+        return lines
+
+    async def _mark_request_notified(self, req: Any) -> None:
+        """把审批结果标记为「已送达」（主动推送成功或已在 /quota me 展示）。"""
+        try:
+            await self.storage.update_request(mark_notified(req))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("quota_hub 标记申请 #%s 已通知失败: %s", req.id, exc)
+
+    @staticmethod
+    def _fmt_used(used: int, limit: int) -> str:
+        return f"{used}/不限" if limit < 0 else f"{used}/{limit}"
+
+    @staticmethod
+    def _fmt_time(ts: float) -> str:
+        """长窗口到期时刻按服务端本地时区展示。"""
+        return time.strftime("%m-%d %H:%M", time.localtime(ts))
 
     @staticmethod
     def _fmt_hours(hours: float) -> str:
@@ -911,7 +1189,6 @@ class QuotaHub(QuotaApiMixin, Star):
         deleted = await self._clear_override(*target)
         yield event.plain_result("✅ 已删除覆盖" if deleted else "⚠️ 未找到对应覆盖")
 
-    @filter.permission_type(PermissionType.ADMIN)
     @quota_root.command("reset")
     async def quota_reset(
         self,
@@ -919,13 +1196,85 @@ class QuotaHub(QuotaApiMixin, Star):
         scope: str | None = None,
         a: str | None = None,
         b: str | None = None,
+        c: str | None = None,
     ):
-        target = self._scope_target(scope, a, b)
-        if target is None:
-            yield event.plain_result("用法：/quota reset user|group|member <...>")
+        """``/quota reset me [long]`` 自助；其余分支需管理员（故不加权限装饰器）。"""
+        word = str(scope or "").lower()
+        args, window = self._split_window([a, b, c])
+        if word == "me":
+            async for result in self._self_reset(event, window):
+                yield result
             return
-        await self._reset_entity(*target)
-        yield event.plain_result("✅ 已重置该实体的当前窗口用量")
+        if not event.is_admin():
+            yield event.plain_result("⚠️ 该指令仅管理员可用；重置自己请用 /quota reset me")
+            return
+        args = args + [None, None]
+        target = self._scope_target(word, args[0], args[1])
+        if target is None:
+            yield event.plain_result(
+                "用法：/quota reset me|user|group|member <...> [long]\n"
+                "省略 long 时重置短窗口；带 long 时结束当前长窗口周期"
+            )
+            return
+        await self._reset_entity(
+            *target, window, ACTOR_ADMIN, normalize_id(event.get_sender_id())
+        )
+        yield event.plain_result(
+            f"✅ 已重置该实体的{WINDOW_LABELS.get(window, window)}用量（不消耗自助次数，"
+            "用量记录与历史统计不受影响）"
+        )
+
+    async def _self_reset(self, event: AstrMessageEvent, window: str):
+        """自助重置：受 allow_self_reset 与前置条件约束，消耗一次重置次数。"""
+        if not self._config_bool("allow_self_reset", False):
+            yield event.plain_result("⚠️ 管理员未开放自助重置")
+            return
+        group_id = normalize_id(event.get_group_id())
+        user_id = normalize_id(event.get_sender_id())
+        if not user_id:
+            yield event.plain_result("⚠️ 无法识别你的用户 ID")
+            return
+        # 群共享池不可自助重置：群里作用于「你在本群」，私聊作用于「个人」
+        key = scopes_for(group_id, user_id)[-1]
+        now = self._now()
+        await self.service.touch(key, now)
+        quota = self._resolve_quota(key)
+        calls, tokens, _oldest = self.aggregator.usage(key, now, quota.window_hours)
+        refusal = check_self_reset(
+            self.service.state_of(key),
+            window,
+            limited=self._entity_limited(key, quota, window),
+            has_short_usage=calls > 0 or tokens > 0,
+            days=quota.long_window_days,
+            now=now,
+        )
+        if refusal is not None:
+            yield event.plain_result(f"⚠️ {REFUSAL_MESSAGES[refusal]}")
+            return
+        state = await self.service.reset(key, window, ACTOR_SELF, user_id, consume=True)
+        yield event.plain_result(
+            f"✅ 已重置你的{WINDOW_LABELS.get(window, window)}用量，本周期还剩 "
+            f"{allowance(state, window)} 次自助重置"
+        )
+
+    def _entity_limited(self, key: ScopeKey, quota: Quota, window: str) -> bool:
+        """该实体在对应窗口上是否真的受限流约束（否则重置没有意义）。"""
+        if not quota.enabled:
+            return False
+        if not self._is_subject_to_limit(key.group_id, key.user_id):
+            return False
+        if window == WINDOW_SHORT:
+            return quota.call_limit >= 0 or quota.token_limit >= 0
+        return quota.long_calls >= 0 or quota.long_tokens >= 0
+
+    @staticmethod
+    def _split_window(values: list[Any]) -> tuple[list[str], str]:
+        """从指令尾部切出可选的窗口词（``short`` / ``long``），缺省为短窗口。"""
+        args = [str(v) for v in values if v is not None and str(v) != ""]
+        window = WINDOW_SHORT
+        if args and args[-1].lower() in VALID_WINDOWS:
+            window = args.pop().lower()
+        return args, window
 
     @staticmethod
     def _scope_target(
@@ -952,6 +1301,416 @@ class QuotaHub(QuotaApiMixin, Star):
         if allow_defaults and scope == "userdef" and a:
             return (SCOPE_USER_DEFAULT, "", normalize_id(a))
         return None
+
+    # --- 指令：申请 / 发放 / 长窗口与重置次数设置 ------------------------
+
+    @quota_root.command("request")
+    async def quota_request(
+        self,
+        event: AstrMessageEvent,
+        window: str | None = None,
+        amount: str | None = None,
+        r1: str | None = None,
+        r2: str | None = None,
+        r3: str | None = None,
+        r4: str | None = None,
+    ):
+        """``/quota request short|long [数量] [理由]``：向管理员申请追加重置次数。"""
+        usage = "用法：/quota request short|long [数量] [理由]"
+        # 开关关闭时立即回复：不推进周期、不查库，避免被随手刷指令拖累
+        if not self._config_bool("allow_reset_request", False):
+            yield event.plain_result("⚠️ 管理员未开放重置次数申请")
+            return
+        try:
+            count = 1 if amount is None else int(amount)
+        except (TypeError, ValueError):
+            yield event.plain_result(usage)
+            return
+        user_id = normalize_id(event.get_sender_id())
+        if not user_id:
+            yield event.plain_result("⚠️ 无法识别你的用户 ID")
+            return
+        # 群池不可自助申请：群里作用于成员实体，私聊作用于私聊实体
+        key = scopes_for(normalize_id(event.get_group_id()), user_id)[-1]
+        now = self._now()
+        await self.service.touch(key, now)
+        try:
+            pending = await self.service.pending_request(key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("quota_hub 读取待审批申请失败: %s", exc)
+            yield event.plain_result("⚠️ 读取申请状态失败，请稍后再试")
+            return
+        refusal = validate_new_request(
+            str(window or "").lower(),
+            count,
+            allow=True,  # 开关已在入口处校验
+            max_count=self._request_max_count(),
+            cycle_active=self.service.is_active(key, now),
+            has_pending=pending is not None,
+        )
+        if refusal is not None:
+            yield event.plain_result(f"⚠️ {refusal}")
+            return
+        req = new_request(
+            key.scope,
+            key.group_id,
+            key.user_id,
+            str(window).lower(),
+            count,
+            self._join_words([r1, r2, r3, r4]),
+            now,
+            self.service.state_of(key).window_start or 0.0,
+            str(getattr(event, "unified_msg_origin", "") or ""),
+        )
+        try:
+            saved = await self.storage.insert_request(req)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("quota_hub 提交申请失败: %s", exc)
+            yield event.plain_result("⚠️ 提交申请失败，请稍后再试")
+            return
+        sent = await self._notify_admins(
+            f"📥 新的重置次数申请\n{describe(saved)}\n"
+            f"批准：/quota approve {saved.id} [数量]\n"
+            f"拒绝：/quota deny {saved.id} [理由]"
+        )
+        # 未配置通知会话或推送失败时提示申请者，避免误以为管理员已经收到
+        tip = "" if sent else "\n（未能通知到管理员，可提醒管理员用 /quota requests 查看）"
+        yield event.plain_result(f"✅ 申请已提交：#{saved.id}，请等待管理员审批{tip}")
+
+    @quota_root.command("requests")
+    async def quota_requests(self, event: AstrMessageEvent):
+        if not event.is_admin():
+            yield event.plain_result(ADMIN_ONLY_TIP)
+            return
+        try:
+            rows = await self.storage.list_requests(REQUEST_PENDING, 20)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("quota_hub 读取申请列表失败: %s", exc)
+            yield event.plain_result("⚠️ 读取申请列表失败，详情见服务端日志")
+            return
+        alive = []
+        for req in rows:
+            fresh = await self.service.refresh_request(req)  # 惰性作废已过期的申请
+            if fresh is not None:
+                alive.append(fresh)
+        if not alive:
+            yield event.plain_result("✅ 当前没有待审批的申请")
+            return
+        lines = ["📥 待审批申请："] + [f"· {describe(req)}" for req in alive]
+        lines.append("批准：/quota approve <id> [数量]；拒绝：/quota deny <id> [理由]")
+        yield event.plain_result("\n".join(lines))
+
+    @quota_root.command("approve")
+    async def quota_approve(
+        self,
+        event: AstrMessageEvent,
+        request_id: str | None = None,
+        amount: str | None = None,
+    ):
+        if not event.is_admin():
+            yield event.plain_result(ADMIN_ONLY_TIP)
+            return
+        req, error = await self._load_request(request_id)
+        if error is not None:
+            yield event.plain_result(error)
+            return
+        count: int | None = None
+        if amount is not None:
+            try:
+                count = int(amount)
+            except (TypeError, ValueError):
+                yield event.plain_result("用法：/quota approve <id> [数量]")
+                return
+        try:
+            decided = approve(req, self._now(), normalize_id(event.get_sender_id()), count)
+        except ValueError as exc:
+            yield event.plain_result(f"⚠️ {exc}")
+            return
+        try:
+            await self.storage.update_request(decided)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("quota_hub 更新申请 #%s 失败: %s", decided.id, exc)
+            yield event.plain_result("⚠️ 保存审批结果失败，详情见服务端日志")
+            return
+        key = ScopeKey(decided.scope, decided.group_id, decided.user_id)
+        short = decided.granted if decided.window == WINDOW_SHORT else 0
+        state = await self.service.grant(key, short, decided.granted - short)
+        await self._notify_requester(decided)
+        yield event.plain_result(
+            f"✅ 已批准 #{decided.id}：发放 {decided.granted} 次"
+            f"{WINDOW_LABELS.get(decided.window, decided.window)}重置；"
+            f"该实体现有短 {state.short_allowance} / 长 {state.long_allowance} 次"
+        )
+
+    @quota_root.command("deny")
+    async def quota_deny(
+        self,
+        event: AstrMessageEvent,
+        request_id: str | None = None,
+        r1: str | None = None,
+        r2: str | None = None,
+        r3: str | None = None,
+        r4: str | None = None,
+    ):
+        if not event.is_admin():
+            yield event.plain_result(ADMIN_ONLY_TIP)
+            return
+        req, error = await self._load_request(request_id)
+        if error is not None:
+            yield event.plain_result(error)
+            return
+        try:
+            decided = deny(
+                req,
+                self._now(),
+                normalize_id(event.get_sender_id()),
+                self._join_words([r1, r2, r3, r4]),
+            )
+        except ValueError as exc:
+            yield event.plain_result(f"⚠️ {exc}")
+            return
+        try:
+            await self.storage.update_request(decided)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("quota_hub 更新申请 #%s 失败: %s", decided.id, exc)
+            yield event.plain_result("⚠️ 保存审批结果失败，详情见服务端日志")
+            return
+        await self._notify_requester(decided)
+        yield event.plain_result(f"✅ 已拒绝 #{decided.id}")
+
+    @quota_root.command("grant")
+    async def quota_grant(
+        self,
+        event: AstrMessageEvent,
+        scope: str | None = None,
+        a: str | None = None,
+        b: str | None = None,
+        c: str | None = None,
+        d: str | None = None,
+    ):
+        """``/quota grant user|member <...> <短窗次数> <长窗次数>``：为当前周期发放。"""
+        if not event.is_admin():
+            yield event.plain_result(ADMIN_ONLY_TIP)
+            return
+        usage = (
+            "用法：/quota grant user <用户ID> <短窗次数> <长窗次数>\n"
+            "　　　/quota grant member <群号> <用户ID> <短窗次数> <长窗次数>"
+        )
+        word = str(scope or "").lower()
+        try:
+            if word == "user" and a is not None and b is not None and c is not None:
+                key = ScopeKey(SCOPE_PRIVATE, "", normalize_id(a))
+                short, long = int(b), int(c)
+            elif word == "member" and None not in (a, b, c, d):
+                key = ScopeKey(SCOPE_MEMBER, normalize_id(a), normalize_id(b))
+                short, long = int(c), int(d)
+            else:
+                raise ValueError
+            if short < 0 or long < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            yield event.plain_result(usage)
+            return
+        now = self._now()
+        await self.service.touch(key, now)
+        if not self.service.is_active(key, now):
+            # 开窗不补满、到期才补满：没有周期时发放的次数会在到期补满时被抹掉
+            yield event.plain_result("⚠️ 该实体当前没有进行中的周期，无法发放")
+            return
+        state = await self.service.grant(key, short, long)
+        yield event.plain_result(
+            f"✅ 已发放：短窗口 +{short}、长窗口 +{long}；该实体现有短 "
+            f"{state.short_allowance} / 长 {state.long_allowance} 次"
+        )
+
+    @quota_root.command("setlong")
+    async def quota_setlong(
+        self,
+        event: AstrMessageEvent,
+        scope: str | None = None,
+        a: str | None = None,
+        b: str | None = None,
+        c: str | None = None,
+        d: str | None = None,
+        e: str | None = None,
+    ):
+        """只写长窗口三个字段，其余覆盖字段（含短窗口、回退）保持不变。"""
+        if not event.is_admin():
+            yield event.plain_result(ADMIN_ONLY_TIP)
+            return
+        usage = (
+            "用法：/quota setlong user|group|members|userdef <ID> <次数> <Token> [天数]\n"
+            "　　　/quota setlong member <群号> <用户ID> <次数> <Token> [天数]\n"
+            "　　　次数/Token 填 -1 表示不限，天数省略则沿用当前设置"
+        )
+        word = str(scope or "").lower()
+        if word == "member":
+            target, values = self._scope_target(word, a, b), (c, d, e)
+        else:
+            target, values = (
+                self._scope_target(word, a, None, allow_defaults=True),
+                (b, c, d),
+            )
+        calls, tokens, days = values
+        if target is None or calls is None or tokens is None:
+            yield event.plain_result(usage)
+            return
+        try:
+            call_limit, token_limit = int(calls), int(tokens)
+            day_value = None if days is None or str(days) == "" else float(days)
+        except (TypeError, ValueError):
+            yield event.plain_result(usage)
+            return
+        if call_limit < -1 or token_limit < -1:
+            yield event.plain_result("次数 / Token 需大于等于 -1（-1 表示不限）")
+            return
+        if day_value is not None and day_value <= 0:
+            yield event.plain_result("天数必须大于 0")
+            return
+        ov = Override(
+            *target,
+            long_calls=call_limit,
+            long_tokens=token_limit,
+            long_window_days=day_value,
+        )
+        fields = ["long_calls", "long_tokens"]
+        if day_value is not None:
+            fields.append("long_window_days")
+        merged = merge_fields(self._overrides.get(ov.key), ov, fields)
+        await self._set_override(merged)
+        yield event.plain_result(
+            f"✅ 已设置 {merged.scope} 长窗口：次数={merged.long_calls}"
+            f" Token={merged.long_tokens} 天数={merged.long_window_days or '默认'}"
+        )
+
+    @quota_root.command("setreset")
+    async def quota_setreset(
+        self,
+        event: AstrMessageEvent,
+        scope: str | None = None,
+        a: str | None = None,
+        b: str | None = None,
+        c: str | None = None,
+        d: str | None = None,
+    ):
+        """只写「每周期自助重置次数」两个字段（群作用域没有意义，不接受）。"""
+        if not event.is_admin():
+            yield event.plain_result(ADMIN_ONLY_TIP)
+            return
+        usage = (
+            "用法：/quota setreset user|members|userdef <ID> <短窗次数> <长窗次数>\n"
+            "　　　/quota setreset member <群号> <用户ID> <短窗次数> <长窗次数>"
+        )
+        word = str(scope or "").lower()
+        if word == "member":
+            target, values = self._scope_target(word, a, b), (c, d)
+        elif word in ("user", "members", "userdef"):
+            target, values = (
+                self._scope_target(word, a, None, allow_defaults=True),
+                (b, c),
+            )
+        else:
+            target, values = None, (None, None)
+        short_raw, long_raw = values
+        if target is None or short_raw is None or long_raw is None:
+            yield event.plain_result(usage)
+            return
+        try:
+            short, long = int(short_raw), int(long_raw)
+        except (TypeError, ValueError):
+            yield event.plain_result(usage)
+            return
+        if short < 0 or long < 0:
+            yield event.plain_result("重置次数不能为负数")
+            return
+        ov = Override(*target, self_reset_short=short, self_reset_long=long)
+        merged = merge_fields(
+            self._overrides.get(ov.key), ov, ["self_reset_short", "self_reset_long"]
+        )
+        await self._set_override(merged)
+        yield event.plain_result(
+            f"✅ 已设置 {merged.scope} 每周期自助重置次数：短窗口 {short} 次、"
+            f"长窗口 {long} 次（下个自然周期生效）"
+        )
+
+    @quota_root.command("session")
+    async def quota_session(self, event: AstrMessageEvent):
+        if not event.is_admin():
+            yield event.plain_result(ADMIN_ONLY_TIP)
+            return
+        origin = str(getattr(event, "unified_msg_origin", "") or "")
+        yield event.plain_result(
+            f"📎 当前会话标识：\n{origin}\n"
+            "把它填进配置项「申请通知会话列表」即可在此会话接收申请通知。"
+        )
+
+    # --- 申请辅助 / 通知 ------------------------------------------------
+
+    async def _load_request(self, request_id: Any) -> tuple[Any, str | None]:
+        """按 ID 取申请并做惰性作废检查，返回 ``(申请, 错误文案)``。"""
+        try:
+            rid = int(request_id)
+        except (TypeError, ValueError):
+            return None, "用法：<申请ID> 必须是整数，用 /quota requests 查看"
+        try:
+            req = await self.storage.get_request(rid)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("quota_hub 读取申请 #%s 失败: %s", rid, exc)
+            return None, "⚠️ 读取申请失败，详情见服务端日志"
+        if req is None:
+            return None, f"⚠️ 未找到申请 #{rid}"
+        fresh = await self.service.refresh_request(req)
+        if fresh is None:
+            return None, f"⚠️ 申请 #{rid} 所在周期已结束，已自动作废"
+        return fresh, None
+
+    @staticmethod
+    def _join_words(values: list[Any], limit: int = 100) -> str:
+        """把指令尾部的若干可选词拼成一句（理由 / 备注）。"""
+        text = " ".join(str(v) for v in values if v is not None and str(v) != "")
+        return text.strip()[:limit]
+
+    async def _push(self, origin: str, text: str) -> bool:
+        """主动推送一条文本消息；失败只记 warning（部分平台不支持主动推送）。
+
+        ``context.send_message`` 在找不到匹配平台时**返回 False 而不抛异常**，
+        因此不能只靠 try/except 判断送达：返回假值同样视为未送达，否则会把
+        「没送出去」误记成已通知（申请者再也看不到审批结果）。
+        """
+        if not origin:
+            return False
+        try:
+            delivered = await self.context.send_message(origin, MessageChain().message(text))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("quota_hub 推送到会话 %s 失败: %s", origin, exc)
+            return False
+        if not delivered:
+            logger.warning(
+                "quota_hub 推送到会话 %s 未送达：未找到匹配的平台（请检查会话标识）",
+                origin,
+            )
+            return False
+        return True
+
+    async def _notify_admins(self, text: str) -> int:
+        """逐个通知配置的管理员会话，返回真正送达的数量（每个目标独立 try/except）。"""
+        sessions = self.config.get("request_notify_sessions") or []
+        if not isinstance(sessions, list):
+            logger.warning(
+                "quota_hub 配置项 request_notify_sessions 不是数组（实际 %s），已忽略",
+                type(sessions).__name__,
+            )
+            return 0
+        sent = 0
+        for origin in sessions:
+            if await self._push(str(origin).strip(), text):
+                sent += 1
+        return sent
+
+    async def _notify_requester(self, req: Any) -> None:
+        """把审批结果推给申请者；推送失败则保持未送达，留待 /quota me 展示。"""
+        if await self._push(req.requester_origin, decision_text(req)):
+            await self._mark_request_notified(req)
 
     @filter.permission_type(PermissionType.ADMIN)
     @quota_root.command("remark")

@@ -64,6 +64,48 @@ def test_query_usage_respects_cutoff(tmp_path):
     assert _run(lambda: scenario()) == (1, 20)
 
 
+def test_usage_since_markers_batches_per_entity_cutoffs(tmp_path):
+    """一次调用取多个实体、各自不同起点的用量（等价于逐个 query_usage）。"""
+
+    async def scenario():
+        storage = await _fresh(tmp_path)
+        await storage.insert_events(
+            [
+                (1, 1000, "p", "g1", "u1", 1, 10, ""),
+                (2, 5000, "p", "g1", "u1", 1, 20, ""),
+                (3, 5000, "p", "g1", "u2", 1, 30, ""),
+                (4, 1000, "p", "", "u3", 1, 40, ""),
+            ]
+        )
+        rows = await storage.usage_since_markers(
+            [
+                (SCOPE_GROUP, "g1", "", 4000.0),
+                (SCOPE_MEMBER, "g1", "u1", 0.0),
+                (SCOPE_MEMBER, "g1", "u2", 9000.0),
+                (SCOPE_PRIVATE, "", "u3", 0.0),
+            ]
+        )
+        single = await storage.query_usage(SCOPE_GROUP, "g1", "", 4000)
+        await storage.close()
+        return rows, single
+
+    rows, single = _run(lambda: scenario())
+    assert rows[(SCOPE_GROUP, "g1", "")] == (2, 50)  # 4000 之后的两条
+    assert rows[(SCOPE_MEMBER, "g1", "u1")] == (2, 30)
+    assert rows[(SCOPE_MEMBER, "g1", "u2")] == (0, 0)  # 起点晚于全部用量
+    assert rows[(SCOPE_PRIVATE, "", "u3")] == (1, 40)
+    assert rows[(SCOPE_GROUP, "g1", "")] == single  # 与单条查询口径一致
+
+
+def test_usage_since_markers_empty_input_skips_query(tmp_path):
+    async def scenario():
+        storage = await _fresh(tmp_path)
+        await storage.close()  # 已关闭：若真去查库会抛 RuntimeError
+        return await storage.usage_since_markers([])
+
+    assert _run(lambda: scenario()) == {}
+
+
 def test_load_recent_for_rebuild(tmp_path):
     async def scenario():
         storage = await _fresh(tmp_path)
