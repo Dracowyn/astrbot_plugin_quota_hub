@@ -247,28 +247,50 @@ def _window_label(decision: Decision) -> str:
     return f"{name}({_format_number(decision.window_hours)}小时)"
 
 
-def format_block_message(template: str, decision: Decision) -> str:
-    """用判定结果渲染拦截提示模板，遇到未知变量时退回安全文案。"""
-    scope_label = SCOPE_LABELS.get(decision.scope or "", decision.scope or "")
-    metric_label = METRIC_LABELS.get(decision.metric or "", decision.metric or "")
-    window_label = _window_label(decision)
-    values = {
+def _message_values(decision: Decision) -> dict[str, object]:
+    """拦截提示与自动重置提示共用的模板变量表。"""
+    return {
         "scope": decision.scope or "",
-        "scope_label": scope_label,
+        "scope_label": SCOPE_LABELS.get(decision.scope or "", decision.scope or ""),
         "metric": decision.metric or "",
-        "metric_label": metric_label,
+        "metric_label": METRIC_LABELS.get(decision.metric or "", decision.metric or ""),
         "used": decision.used,
         "limit": decision.limit,
         "window_hours": _format_number(decision.window_hours),
         "window_days": _format_number(decision.window_days),
-        "window_label": window_label,
+        "window_label": _window_label(decision),
         "reset_in": format_duration(decision.reset_in),
     }
+
+
+def format_block_message(template: str, decision: Decision) -> str:
+    """用判定结果渲染拦截提示模板，遇到未知变量时退回安全文案。"""
+    values = _message_values(decision)
     try:
         return template.format(**values)
     except (KeyError, IndexError, ValueError):
         return (
-            f"已达使用上限（{scope_label}{window_label}{metric_label}："
+            f"已达使用上限（{values['scope_label']}{values['window_label']}"
+            f"{values['metric_label']}："
             f"{decision.used}/{decision.limit}），约 "
             f"{format_duration(decision.reset_in)} 后恢复。"
+        )
+
+
+def format_auto_reset_message(
+    template: str, decision: Decision, remaining: int
+) -> str:
+    """渲染「触顶自动使用一次重置次数」的提示模板。
+
+    变量与 ``format_block_message`` 同一套，另加 ``{remaining}``（重置后该窗口的
+    剩余重置次数）。模板含未知变量时退回安全中文文案（含窗口标签与剩余次数）。
+    """
+    values = _message_values(decision)
+    values["remaining"] = remaining
+    try:
+        return template.format(**values)
+    except (KeyError, IndexError, ValueError):
+        return (
+            f"已达{values['window_label']}上限，已自动为你使用 1 次重置"
+            f"（本周期剩余 {remaining} 次），本次请求继续。"
         )

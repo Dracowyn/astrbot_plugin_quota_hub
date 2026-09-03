@@ -190,6 +190,24 @@
     "default": [],
     "hint": "有新申请时主动推送到这些会话（unified_msg_origin，可在目标会话里用 /quota session 获取）。qq_official 平台不支持主动推送。"
   },
+  "auto_reset_on_block": {
+    "description": "触顶自动使用重置次数",
+    "type": "bool",
+    "default": false,
+    "hint": "达到上限时自动消耗一次该窗口的重置次数并继续放行（每次请求最多一次）。前置条件与 /quota reset me 完全一致；群共享池不适用（群池只有管理员可重置）。短窗口触顶消耗短窗口次数，长窗口触顶消耗长窗口次数。注意本开关不受「允许用户自助重置」(allow_self_reset) 控制，两者是独立开关：关闭自助重置后自动重置仍会生效。"
+  },
+  "auto_reset_silent": {
+    "description": "自动使用重置次数时不提示",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后自动重置不在会话内提示，用户仍可从 /quota me 的剩余次数与中台重置日志看到。"
+  },
+  "auto_reset_message": {
+    "description": "自动重置提示模板",
+    "type": "text",
+    "default": "♻️ 已达{window_label}上限，自动为你使用 1 次重置（本周期剩余 {remaining} 次），本次请求继续。",
+    "hint": "可用变量：{scope} {scope_label} {window_label} {window_days} {metric} {metric_label} {used} {limit} {window_hours} {reset_in} {remaining}"
+  },
   "monitored_groups": {
     "description": "监控群列表（allowlist 模式）",
     "type": "list",

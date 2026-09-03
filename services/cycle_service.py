@@ -233,13 +233,20 @@ class CycleService:
         actor_id: str = "",
         *,
         consume: bool,
+        now: float | None = None,
     ) -> cycles.CycleState:
         """执行一次重置：短窗口写标记、长窗口关窗，并记一条审计日志。
 
         ``consume=True``（自助重置）时扣减一次对应窗口的重置次数；管理员 / 中台
         重置传 ``False``。调用方须先校验前置条件（见 ``core.cycles.check_self_reset``）。
+
+        ``now`` 为重置生效时刻，``None``（手动 / 管理员 / 中台重置）时取当前时钟。
+        限流热路径**必须显式传入判定用的 ``now``**：短窗口重置标记若晚于记账时刻，
+        触发这次自动重置的调用会被自己写下的标记驱逐出窗口，等于每次自动重置白
+        放行一次（标记是「只统计 ts >= marker 的用量」的护栏，见 docs/adr/0001）。
         """
-        now = self._now()
+        if now is None:
+            now = self._now()
         state = cycles.apply_reset(self.state_of(key), window, now)
         if consume:
             state = cycles.consume_allowance(state, window)

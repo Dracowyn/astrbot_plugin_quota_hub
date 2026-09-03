@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from core import quota
-from core.models import Decision, Override, Quota
+from core.models import WINDOW_LONG, Decision, Override, Quota
 from core.quota import ScopeUsage
 
 # --- resolve_quota -------------------------------------------------------
@@ -104,6 +104,52 @@ def test_format_block_message_unknown_variable_falls_back():
     d = Decision(blocked=True, scope="group", metric="tokens", used=5, limit=5)
     msg = quota.format_block_message("{nonexistent_var}", d)
     assert "5/5" in msg  # 退回安全文案
+
+
+# --- format_auto_reset_message ------------------------------------------
+
+
+def test_format_auto_reset_message_substitutes_variables():
+    d = Decision(
+        blocked=True,
+        scope="member",
+        metric="calls",
+        used=30,
+        limit=30,
+        window_hours=5.0,
+        reset_in=3660,
+    )
+    msg = quota.format_auto_reset_message(
+        "已达{window_label}上限，自动使用 1 次重置（剩余 {remaining} 次）"
+        "，{scope_label}{metric_label} {used}/{limit}",
+        d,
+        2,
+    )
+    assert "已达短窗口(5小时)上限" in msg
+    assert "剩余 2 次" in msg
+    assert "你在本群调用次数 30/30" in msg
+
+
+def test_format_auto_reset_message_renders_long_window():
+    d = Decision(
+        blocked=True,
+        scope="private",
+        metric="calls",
+        used=50,
+        limit=50,
+        window=WINDOW_LONG,
+        window_days=7.0,
+        reset_in=86400,
+    )
+    msg = quota.format_auto_reset_message("{window_label}/{window_days}/{remaining}", d, 0)
+    assert msg == "长窗口(7天)/7/0"
+
+
+def test_format_auto_reset_message_unknown_variable_falls_back():
+    d = Decision(blocked=True, scope="private", metric="calls", used=5, limit=5)
+    msg = quota.format_auto_reset_message("{nonexistent_var}", d, 3)
+    assert "短窗口" in msg  # 退回安全文案，含窗口标签
+    assert "剩余 3 次" in msg
 
 
 # --- decide_scopes（群聊双作用域同时生效）-------------------------------

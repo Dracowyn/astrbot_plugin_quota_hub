@@ -11,7 +11,13 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 try:  # 部署时作为 data.plugins.<name>.api.serializers 加载
-    from ..core.cycles import ACTOR_ADMIN, ACTOR_DASHBOARD, ACTOR_SELF, CycleState
+    from ..core.cycles import (
+        ACTOR_ADMIN,
+        ACTOR_AUTO,
+        ACTOR_DASHBOARD,
+        ACTOR_SELF,
+        CycleState,
+    )
     from ..core.models import (
         WINDOW_LABELS,
         Override,
@@ -19,7 +25,13 @@ try:  # 部署时作为 data.plugins.<name>.api.serializers 加载
     )
     from ..core.requests import STATUS_LABELS, ResetRequest, entity_text
 except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜底
-    from core.cycles import ACTOR_ADMIN, ACTOR_DASHBOARD, ACTOR_SELF, CycleState
+    from core.cycles import (
+        ACTOR_ADMIN,
+        ACTOR_AUTO,
+        ACTOR_DASHBOARD,
+        ACTOR_SELF,
+        CycleState,
+    )
     from core.models import (
         WINDOW_LABELS,
         Override,
@@ -28,7 +40,12 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
     from core.requests import STATUS_LABELS, ResetRequest, entity_text
 
 # 重置发起者的中文标签（日志表「发起」列）
-ACTOR_LABELS = {ACTOR_SELF: "本人", ACTOR_ADMIN: "管理员", ACTOR_DASHBOARD: "中台"}
+ACTOR_LABELS = {
+    ACTOR_SELF: "本人",
+    ACTOR_ADMIN: "管理员",
+    ACTOR_DASHBOARD: "中台",
+    ACTOR_AUTO: "自动",
+}
 
 
 # --- 取值解析 -----------------------------------------------------------

@@ -229,6 +229,36 @@ def test_list_reset_log_respects_limit(tmp_path):
     assert [e.ts for e in entries] == [1004, 1003]
 
 
+def test_purge_reset_log_drops_only_entries_before_cutoff(tmp_path):
+    async def scenario():
+        storage = await _fresh(tmp_path)
+        for i in range(5):
+            await storage.append_reset_log(
+                ResetLogEntry(
+                    ts=1000 + i, scope=SCOPE_PRIVATE, group_id="", user_id="u1",
+                    window="short", actor=ACTOR_SELF,
+                )
+            )
+        removed = await storage.purge_reset_log(1003)
+        entries = await storage.list_reset_log()
+        await storage.close()
+        return removed, entries
+
+    removed, entries = _run(lambda: scenario())
+    assert removed == 3  # 1000 / 1001 / 1002
+    assert [e.ts for e in entries] == [1004, 1003]  # 恰在 cutoff 上的保留
+
+
+def test_purge_reset_log_on_empty_table_is_noop(tmp_path):
+    async def scenario():
+        storage = await _fresh(tmp_path)
+        removed = await storage.purge_reset_log(9999)
+        await storage.close()
+        return removed
+
+    assert _run(lambda: scenario()) == 0
+
+
 # --- reset_requests ----------------------------------------------------------
 
 

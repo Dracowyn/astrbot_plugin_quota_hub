@@ -7,6 +7,40 @@
 
 ## [未发布]
 
+## [0.4.1] - 2026-09-03
+
+### 新增
+
+- **触顶自动使用重置次数**：新增配置项 `auto_reset_on_block`（默认关闭）、
+  `auto_reset_silent`（默认关闭）、`auto_reset_message`（提示模板，默认
+  `♻️ 已达{window_label}上限，自动为你使用 1 次重置（本周期剩余 {remaining}
+  次），本次请求继续。`，可用变量与拦截提示同一套外加 `{remaining}`：`{scope}
+  {scope_label} {window_label} {window_days} {metric} {metric_label} {used}
+  {limit} {window_hours} {reset_in} {remaining}`）。开启后，请求触顶被拦截
+  时系统自动消耗一次触发窗口（短窗口触顶消耗短窗口次数、长窗口触顶消耗长
+  窗口次数）对应的重置次数并重新判定，通过则本次请求继续；前置条件与
+  `/quota reset me` 完全一致，但**不受 `allow_self_reset` 控制**——两者是
+  独立开关。群共享池永不自动重置（群池只有管理员可重置），作用的实体与手动
+  自助重置一致：群里为「你在本群」的成员实体、私聊为私聊实体。
+  `self_reset_long_count` 默认 `0`，故长窗口自动重置默认不会发生。每次请求
+  最多自动重置一次（不连锁），且**不会白扣次数**：落盘重置前先做一次干跑
+  判定，若长短窗口同时超限、或群共享池已满导致重置也救不回来，就直接照常
+  拦截、不消耗次数；仅极少数并发场景下才可能出现「已消耗次数但仍被拦截」，
+  此时会先提示次数已消耗、再发送常规拦截提示。长窗口自动重置会结束当前
+  周期，下一个周期不补满次数（与手动长重置同规则）。`auto_reset_silent`
+  开启后不在会话内提示，用户仍可从 `/quota me` 的剩余次数与中台「重置日志」
+  （「发起」列新增「自动」取值）看到。若「超限时的措施」为 `fallback`，
+  自动重置把拦截翻成回退判定时供应商预选时机已过，本次请求仍走主模型、不
+  发送「已切换到备用模型」提示，下一次请求才会正常切换；自动重置内部发生
+  异常时降级为照常拦截并记 warning 日志，不会放行。
+
+### 变更
+
+- **`retention_days` 同时清理重置审计日志**：`reset_log`（自助 / 自动 / 管理
+  员重置的审计记录）与用量明细共用 `retention_days` 保留期一并定期清理，
+  `retention_days <= 0` 时不清理；中台「重置日志」只能看到保留期内的记录
+  （不影响任何限流判定）。
+
 ## [0.4.0] - 2026-09-03
 
 ### 新增
@@ -207,7 +241,8 @@
 
 - 内置 `.gitignore` 排除运行时 `data/`（含 SQLite 数据库与主框架配置）、`*.db`、缓存等，避免敏感数据误入版本库。
 
-[未发布]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.4.0...HEAD
+[未发布]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Dracowyn/astrbot_plugin_quota_hub/compare/v0.1.0...v0.2.0

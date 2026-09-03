@@ -336,6 +336,53 @@ def test_admin_reset_does_not_consume_allowance(tmp_path):
     assert logs[0].actor == ACTOR_ADMIN and logs[0].consumed is False
 
 
+def test_reset_with_explicit_now_uses_it_for_marker_and_log(tmp_path):
+    """显式传 ``now`` 时标记与审计日志都用它，而不是内部再取一次时钟。
+
+    限流热路径（触顶自动重置）依赖这一点：标记晚于记账时刻会把触发这次重置的
+    调用挤出短窗口，等于每次自动重置多放行一次。
+    """
+
+    async def scenario():
+        clock = _Clock()
+        storage, aggregator, service, _log = await _build(tmp_path, clock)
+        await service.before_allowed_call([KEY], clock())
+        aggregator.record_call([KEY], clock())
+        clock.advance(60)  # 时钟已经走到 T0+60，但重置要按 T0+30 生效
+        state = await service.reset(
+            KEY, WINDOW_SHORT, ACTOR_SELF, "u1", consume=True, now=T0 + 30
+        )
+        # 标记时刻记一次账：标记是 ``ts < marker`` 才驱逐，同刻的用量应保留
+        aggregator.record_call([KEY], T0 + 30)
+        logs = await storage.list_reset_log()
+        usage = aggregator.usage(KEY, clock(), 5.0)
+        await storage.close()
+        return state, logs, usage, aggregator.marker(KEY)
+
+    state, logs, usage, marker = _run(scenario)
+    assert state.short_marker == T0 + 30
+    assert marker == T0 + 30
+    assert logs[0].ts == T0 + 30
+    assert usage[:2] == (1, 0)  # 标记之前的那次被驱逐，标记同刻的那次保留
+
+
+def test_reset_without_now_falls_back_to_clock(tmp_path):
+    """不传 ``now``（手动 / 管理员 / 中台重置）时行为不变：取当前时钟。"""
+
+    async def scenario():
+        clock = _Clock()
+        storage, _agg, service, _log = await _build(tmp_path, clock)
+        clock.advance(90)
+        state = await service.reset(KEY, WINDOW_SHORT, ACTOR_ADMIN, "a", consume=False)
+        logs = await storage.list_reset_log()
+        await storage.close()
+        return state, logs
+
+    state, logs = _run(scenario)
+    assert state.short_marker == T0 + 90
+    assert logs[0].ts == T0 + 90
+
+
 def test_reset_of_unknown_entity_starts_from_configured_allowance(tmp_path):
     async def scenario():
         clock = _Clock()

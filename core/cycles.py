@@ -15,6 +15,8 @@ from .windows import SECONDS_PER_DAY
 ACTOR_SELF = "self"
 ACTOR_ADMIN = "admin"
 ACTOR_DASHBOARD = "dashboard"
+# 触顶时由系统代替用户消耗一次重置次数（自动重置），前置条件与自助重置完全一致。
+ACTOR_AUTO = "auto"
 
 
 @dataclass(frozen=True)

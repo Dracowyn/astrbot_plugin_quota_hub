@@ -22,7 +22,13 @@ from api.serializers import (
     serialize_quota,
     serialize_request,
 )
-from core.cycles import ACTOR_DASHBOARD, ACTOR_SELF, CycleState, ResetLogEntry
+from core.cycles import (
+    ACTOR_AUTO,
+    ACTOR_DASHBOARD,
+    ACTOR_SELF,
+    CycleState,
+    ResetLogEntry,
+)
 from core.models import SCOPE_MEMBER, WINDOW_LONG, WINDOW_SHORT, Override, Quota
 from core.requests import REQUEST_APPROVED, new_request
 
@@ -149,6 +155,25 @@ def test_serialize_log_entry_actor_labels():
     )
     assert self_row["actor_label"] == "本人"
     assert self_row["actor_name"] == "小明"
+
+    # 触顶自动重置：发起方显示为「自动」，同样消耗次数
+    auto_row = serialize_log_entry(
+        ResetLogEntry(
+            ts=12.0,
+            scope=SCOPE_MEMBER,
+            group_id="g1",
+            user_id="u1",
+            window=WINDOW_SHORT,
+            actor=ACTOR_AUTO,
+            actor_id="u1",
+            consumed=True,
+        ),
+        GROUPS,
+        REMARKS,
+        NAMES,
+    )
+    assert auto_row["actor_label"] == "自动"
+    assert auto_row["consumed"] is True
 
 
 # --- opt_int 边界 -----------------------------------------------------------

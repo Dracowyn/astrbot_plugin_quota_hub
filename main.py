@@ -32,6 +32,7 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
     from .core.aggregator import Aggregator
     from .core.cycles import (
         ACTOR_ADMIN,
+        ACTOR_AUTO,
         ACTOR_SELF,
         REFUSAL_MESSAGES,
         allowance,
@@ -61,6 +62,7 @@ try:  # 部署时作为 data.plugins.<name>.main 加载
     from .core.quota import (
         ScopeUsage,
         decide_scopes,
+        format_auto_reset_message,
         format_block_message,
         merge_fields,
         merge_override,
@@ -89,6 +91,7 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
     from core.aggregator import Aggregator
     from core.cycles import (
         ACTOR_ADMIN,
+        ACTOR_AUTO,
         ACTOR_SELF,
         REFUSAL_MESSAGES,
         allowance,
@@ -118,6 +121,7 @@ except ImportError:  # pragma: no cover - 插件根目录在 sys.path 时的兜�
     from core.quota import (
         ScopeUsage,
         decide_scopes,
+        format_auto_reset_message,
         format_block_message,
         merge_fields,
         merge_override,
@@ -148,6 +152,18 @@ MAINTENANCE_INTERVAL = 300.0  # 后台扫描/清理周期（秒）
 GROUP_NAME_REFRESH_INTERVAL = 600.0  # 经协议刷新群名的最小间隔（秒）
 MEMBER_NAME_TTL = 300.0  # 群成员昵称缓存有效期（秒）
 PROTOCOL_TIMEOUT = 10.0  # 协议调用超时（秒）
+
+# 触顶自动重置的默认提示文案（与 _conf_schema.json 的默认值保持一致）
+DEFAULT_AUTO_RESET_MESSAGE = (
+    "♻️ 已达{window_label}上限，自动为你使用 1 次重置"
+    "（本周期剩余 {remaining} 次），本次请求继续。"
+)
+# 自动重置后仍被其它限额拦截时的提示：次数确实扣了，但不能声称「本次请求继续」，
+# 故不套用户模板（模板默认文案带继续语），改用这句固定文案 + 随后的拦截提示。
+AUTO_RESET_PARTIAL_MESSAGE = (
+    "♻️ 已自动为你使用 1 次{window_label}重置（本周期剩余 {remaining} 次），"
+    "但本次请求仍超出其它限额。"
+)
 
 # 超限措施：直接拦截 / 回退到备用模型继续。
 OVER_LIMIT_BLOCK = "block"
@@ -344,6 +360,11 @@ class QuotaHub(QuotaApiMixin, Star):
                             horizon,
                         )
                     )
+                    # 重置审计日志同样按保留期清理（只增不减会无界增长）。它不参与
+                    # 任何判定，故只需保留期这一条护栏，无须对齐明细的三护栏。
+                    await self.storage.purge_reset_log(
+                        now - retention * SECONDS_PER_DAY
+                    )
                 history_retention = self._config_int("history_retention_days", 0)
                 if history_retention > 0:
                     await self.storage.purge_hourly(
@@ -411,6 +432,19 @@ class QuotaHub(QuotaApiMixin, Star):
 
     def _request_max_count(self) -> int:
         return max(1, self._config_int("request_max_count", 3))
+
+    def _auto_reset_on_block(self) -> bool:
+        """触顶时是否自动消耗一次重置次数继续放行。"""
+        return self._config_bool("auto_reset_on_block", False)
+
+    def _auto_reset_silent(self) -> bool:
+        """自动重置后是否不在会话内提示。"""
+        return self._config_bool("auto_reset_silent", False)
+
+    def _auto_reset_template(self) -> str:
+        return str(
+            self.config.get("auto_reset_message", "") or DEFAULT_AUTO_RESET_MESSAGE
+        )
 
     def _query_denied_message(self) -> str:
         return str(self.config.get("query_denied_message", "") or "管理员未开放配额查询")
@@ -831,8 +865,20 @@ class QuotaHub(QuotaApiMixin, Star):
         prefixes = [str(p) for p in (self.config.get("skip_prefixes") or [])]
         return any(prefix and text.startswith(prefix) for prefix in prefixes)
 
-    def _decide(self, keys: list[ScopeKey], now: float) -> Decision:
-        """同步判定：长窗口到期须由调用方先 ``await service.touch_all(keys, now)``。"""
+    def _scope_items(
+        self,
+        keys: list[ScopeKey],
+        now: float,
+        *,
+        zeroed: tuple[ScopeKey, str] | None = None,
+    ) -> list[ScopeUsage]:
+        """构造 ``decide_scopes`` 的输入（纯同步，无 await）。
+
+        ``zeroed=(key, window)`` 表示「假设该实体该窗口刚被重置」：短窗口把
+        ``calls/tokens`` 归零、``oldest`` 置空，长窗口把 ``long_calls/long_tokens``
+        归零、``long_end`` 置空（重置即关窗）。供自动重置的干跑使用——先算一遍
+        「重置之后还会不会被拦」，避免白扣次数。
+        """
         action_fallback = self._over_limit_action() == OVER_LIMIT_FALLBACK
         provider_ok: dict[str, bool] = {}  # 单次判定内缓存供应商有效性
         items = []
@@ -849,6 +895,13 @@ class QuotaHub(QuotaApiMixin, Star):
                 quota = self._strip_fallback(quota)
             calls, tokens, oldest = self.aggregator.usage(key, now, quota.window_hours)
             long_calls, long_tokens = self.aggregator.long_usage(key)
+            # 传入已解析的配额，避免在 long_end 内再解析一次
+            long_end = self.service.long_end(key, quota)
+            if zeroed is not None and zeroed[0] == key:
+                if zeroed[1] == WINDOW_SHORT:
+                    calls, tokens, oldest = 0, 0, None
+                else:
+                    long_calls, long_tokens, long_end = 0, 0, None
             items.append(
                 ScopeUsage(
                     scope=key.scope,
@@ -858,11 +911,14 @@ class QuotaHub(QuotaApiMixin, Star):
                     oldest=oldest,
                     long_calls=long_calls,
                     long_tokens=long_tokens,
-                    # 传入已解析的配额，避免在 long_end 内再解析一次
-                    long_end=self.service.long_end(key, quota),
+                    long_end=long_end,
                 )
             )
-        return decide_scopes(items, now)
+        return items
+
+    def _decide(self, keys: list[ScopeKey], now: float) -> Decision:
+        """同步判定：长窗口到期须由调用方先 ``await service.touch_all(keys, now)``。"""
+        return decide_scopes(self._scope_items(keys, now), now)
 
     @staticmethod
     def _platform_of(event: AstrMessageEvent) -> str:
@@ -919,7 +975,23 @@ class QuotaHub(QuotaApiMixin, Star):
         # 此处重新判定（而非复用 _preselect_fallback 的结果）：本钩子是放行/拦截/记账的
         # 权威判定点，以判定时刻的最新用量为准；预选钩子仅负责更早地切换供应商。
         decision = self._decide(keys, now)
+        # 触发自动重置的那次判定：提示文案要用它的窗口/指标，故在重判前留存
+        blocked = decision
+        auto_remaining: int | None = None
         if decision.outcome == OUTCOME_BLOCK:
+            # 触顶：先尝试自动消耗一次重置次数并重新判定（每次请求最多一次；
+            # 重置后仍会被拦截的情形由内部干跑提前挡掉，不白扣次数）。
+            # 其中的 await 全部发生在第二次 _decide 之前，故「判定 → 记账」
+            # 之间无 await 的不变量继续成立。
+            decision, auto_remaining = await self._try_auto_reset(keys, decision, now)
+        if decision.outcome == OUTCOME_BLOCK:
+            # 扣了次数却仍被拦截：先说明次数已消耗，再发拦截提示（此分支不记账，
+            # 可自由 await）。干跑（见 _auto_reset）已经挡掉了确定性的白扣，这里
+            # 只兜底并发场景：重置落盘的 await 期间别的请求把额度又用满了。
+            if auto_remaining is not None:
+                await self._send_auto_reset_notice(
+                    event, blocked, auto_remaining, AUTO_RESET_PARTIAL_MESSAGE
+                )
             if bool(self.config.get("send_block_message", True)):
                 template = str(self.config.get("block_message", "") or "")
                 try:
@@ -949,26 +1021,146 @@ class QuotaHub(QuotaApiMixin, Star):
         setattr(event, "_quota_hub_eid", eid)
         await self.service.persist_states(opened)
 
+        # 自动重置提示放在记账之后：它是 await，留在判定与记账之间会重新引入让出间隙
+        if auto_remaining is not None:
+            await self._send_auto_reset_notice(
+                event, blocked, auto_remaining, self._auto_reset_template()
+            )
+
         # 回退区间：供应商已在 on_waiting_llm_request 预切换，此处仅按需提示一次。
         # 放在记账之后：提示是 await，留在判定与记账之间会重新引入让出间隙。
         if decision.outcome == OUTCOME_FALLBACK and decision.fallback_provider_id:
             preselected = str(event.get_extra("_quota_hub_preselected") or "")
             if preselected == decision.fallback_provider_id:
                 await self._maybe_send_fallback_notice(event, decision)
-            else:
-                # 预选未切换（旧版 AstrBot 缺钩子，或并发下两次判定间越过边界）：
-                # 本次实际仍用原供应商，不发「已切换」提示以免误导
                 logger.info(
-                    "quota_hub 回退判定未经预选生效 preselected=%s expected=%s"
+                    "quota_hub 超限回退 scope=%s metric=%s used=%s/%s provider=%s"
                     " group=%s user=%s",
-                    preselected or "-", decision.fallback_provider_id,
+                    decision.scope, decision.metric, decision.used, decision.limit,
+                    decision.fallback_provider_id, group_id, user_id,
+                )
+            else:
+                # 预选未切换：旧版 AstrBot 缺钩子、并发下两次判定间越过了边界，或
+                # 自动重置把拦截翻成了回退（预选钩子早已跑完，见 0.4.1 规格「已知
+                # 后果」）。本次实际仍用主供应商，既不发「已切换」提示，日志也不能
+                # 打 provider= 让人以为切了。
+                logger.info(
+                    "quota_hub 超限回退判定但未切换供应商，本次仍用主模型"
+                    " scope=%s metric=%s used=%s/%s expected_provider=%s"
+                    " preselected=%s group=%s user=%s",
+                    decision.scope, decision.metric, decision.used, decision.limit,
+                    decision.fallback_provider_id, preselected or "-",
                     group_id, user_id,
                 )
-            logger.info(
-                "quota_hub 超限回退 scope=%s metric=%s used=%s/%s provider=%s group=%s user=%s",
-                decision.scope, decision.metric, decision.used, decision.limit,
-                decision.fallback_provider_id, group_id, user_id,
+
+    async def _try_auto_reset(
+        self,
+        keys: list[ScopeKey],
+        decision: Decision,
+        now: float,
+    ) -> tuple[Decision, int | None]:
+        """``_auto_reset`` 的兜底外壳：任何异常都降级为「不重置、保持原判定」。
+
+        本钩子既负责拦截也负责记账，异常一旦逃逸就会变成「既不拦截也不记账」的
+        fail-open（额度形同虚设）。故这里把整段自动重置吞掉，返回调用方传进来的
+        原始拦截判定，让请求按未开启自动重置处理。
+        """
+        try:
+            return await self._auto_reset(keys, decision, now)
+        except Exception as exc:  # noqa: BLE001 - 绝不让异常穿透限流钩子
+            logger.warning(
+                "quota_hub 自动重置异常，降级为照常拦截 scope=%s window=%s: %s",
+                decision.scope, decision.window, exc,
             )
+            return decision, None
+
+    async def _auto_reset(
+        self,
+        keys: list[ScopeKey],
+        decision: Decision,
+        now: float,
+    ) -> tuple[Decision, int | None]:
+        """触顶时自动消耗一次重置次数，返回 ``(重判后的判定, 剩余次数)``。
+
+        未重置时返回 ``(decision, None)``；重置了则返回重置后该窗口的剩余次数，
+        由调用方决定何时发提示（放行路径要等记账之后）。群共享池永不自动重置（与
+        「群池只有管理员可重置」一致）；其余前置条件完全复用 ``check_self_reset``。
+        作用的实体固定为 ``keys[-1]``（群聊=成员实体、私聊=私聊实体），窗口取触发
+        窗口（短窗口触顶消耗短窗口次数，长窗口同理）。
+
+        落盘之前先做一次**同步干跑**：按「该实体该窗口用量已清零」重算一遍判定，
+        仍是拦截（长短窗口同时超限、群池已满……）就不重置，免得白扣次数。
+
+        **顺序不变量**：唯一的 ``await``（重置落盘）排在第二次 ``_decide`` 之前，
+        调用方拿到新判定后即可同步记账，中间不会再让出事件循环。
+        """
+        if not self._auto_reset_on_block():
+            return decision, None
+        if decision.scope not in (SCOPE_PRIVATE, SCOPE_MEMBER):
+            return decision, None
+        key = keys[-1]
+        # 不变量守卫：拦截判定的作用域必须就是要重置的那个实体，否则等于拿别人的
+        # 超限去扣本实体的次数
+        if key.scope != decision.scope:
+            return decision, None
+        window = decision.window
+        quota = self._resolve_quota(key)
+        # 到期已由 _enforce 的 touch_all 推进过，此处只读状态与用量
+        calls, tokens, _oldest = self.aggregator.usage(key, now, quota.window_hours)
+        refusal = check_self_reset(
+            self.service.state_of(key, quota),
+            window,
+            limited=self._entity_limited(key, quota, window),
+            has_short_usage=calls > 0 or tokens > 0,
+            days=quota.long_window_days,
+            now=now,
+        )
+        if refusal is not None:
+            return decision, None
+        # 干跑：纯同步计算，不落盘、不 await；重置也救不回来就别扣次数
+        dry = decide_scopes(self._scope_items(keys, now, zeroed=(key, window)), now)
+        if dry.outcome == OUTCOME_BLOCK:
+            logger.info(
+                "quota_hub 自动重置干跑仍被拦截，跳过重置 scope=%s window=%s"
+                " blocking_scope=%s group=%s user=%s",
+                decision.scope, window, dry.scope, key.group_id, key.user_id,
+            )
+            return decision, None
+        # 必须传入判定用的 now：让重置标记与本次记账时刻一致，否则本次调用会被
+        # 自己写下的标记驱逐出短窗口（等于每次自动重置多放行一次）
+        state = await self.service.reset(
+            key, window, ACTOR_AUTO, key.user_id, consume=True, now=now
+        )
+        remaining = allowance(state, window)
+        logger.info(
+            "quota_hub 自动重置 scope=%s window=%s group=%s user=%s remaining=%s",
+            decision.scope, window, key.group_id, key.user_id, remaining,
+        )
+        # 重置后状态已变，重新取一次真实判定（不复用干跑结果）
+        return self._decide(keys, now), remaining
+
+    async def _send_auto_reset_notice(
+        self,
+        event: AstrMessageEvent,
+        decision: Decision,
+        remaining: int,
+        template: str,
+    ) -> None:
+        """自动重置后在会话内提示；发送失败只记 warning，不影响放行。
+
+        ``decision`` 是触发自动重置的那次拦截判定（提供窗口/指标文案），
+        ``template`` 由调用方按「已放行 / 仍被拦截」选择。
+        """
+        if self._auto_reset_silent():
+            return
+        try:
+            await event.send(
+                MessageChain().message(
+                    format_auto_reset_message(template, decision, remaining)
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("quota_hub 发送自动重置提示失败: %s", exc)
 
     async def _maybe_send_fallback_notice(
         self, event: AstrMessageEvent, decision: Decision

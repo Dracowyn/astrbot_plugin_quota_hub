@@ -3,7 +3,7 @@
 三张表：
 - ``entity_state``：每个限流实体的周期状态（长窗口开窗时刻、短窗口重置标记、
   剩余自助重置次数……），与 ``core.cycles.CycleState`` 一一对应。
-- ``reset_log``：每次重置（self / admin / dashboard）的审计记录。
+- ``reset_log``：每次重置（self / admin / dashboard / auto）的审计记录。
 - ``reset_requests``：追加重置次数的申请及其审批结果。
 
 以 Mixin 注入 ``Storage``（复用其 ``_run`` 串行化机制），风格对齐
@@ -201,6 +201,21 @@ class StateStorageMixin:
                     [limit],
                 ).fetchall()
             ]
+
+        return await self._run(op)  # type: ignore[attr-defined]
+
+    async def purge_reset_log(self, cutoff_ts: float) -> int:
+        """删除 ``ts < cutoff_ts`` 的重置审计记录，返回删除条数。
+
+        审计日志只增不减，长期运行会无界增长；与用量明细共用 ``retention_days``
+        保留期。删掉旧日志不影响任何判定：限流真值在 ``entity_state`` 与聚合器里，
+        ``reset_log`` 纯作展示与审计。
+        """
+
+        def op(conn: sqlite3.Connection) -> int:
+            cur = conn.execute("DELETE FROM reset_log WHERE ts < ?", [int(cutoff_ts)])
+            conn.commit()
+            return cur.rowcount
 
         return await self._run(op)  # type: ignore[attr-defined]
 
